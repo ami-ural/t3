@@ -29,6 +29,7 @@ CANDIDATES = {
     "bpe_65k":  f"{T3}/tokenizers/bpe_64k/tokenizer.json",
     "bpe_100k": f"{T3}/tokenizers/bpe_97k/tokenizer.json",
     "bpe_130k": f"{T3}/tokenizers/bpe_126k/tokenizer.json",
+    "bpe_120k": f"{T3}/tokenizers/bpe_117k/tokenizer.json",
 }
 
 SLICES = {

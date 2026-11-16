@@ -19,6 +19,12 @@
  },
  {
   "slice": "ru_web",
+  "candidate": "bpe_120k",
+  "tok_word": 1.601,
+  "tok_kb": 120.4
+ },
+ {
+  "slice": "ru_web",
   "candidate": "aliceai",
   "tok_word": 1.725,
   "tok_kb": 129.7
@@ -40,6 +46,12 @@
   "candidate": "bpe_130k",
   "tok_word": 1.4,
   "tok_kb": 222.4
+ },
+ {
+  "slice": "en_web",
+  "candidate": "bpe_120k",
+  "tok_word": 1.407,
+  "tok_kb": 223.5
  },
  {
   "slice": "en_web",
@@ -67,6 +79,12 @@
  },
  {
   "slice": "ru_math",
+  "candidate": "bpe_120k",
+  "tok_word": 1.599,
+  "tok_kb": 119.1
+ },
+ {
+  "slice": "ru_math",
   "candidate": "aliceai",
   "tok_word": 1.724,
   "tok_kb": 128.4
@@ -88,6 +106,12 @@
   "candidate": "bpe_130k",
   "tok_word": 3.23,
   "tok_kb": 309.1
+ },
+ {
+  "slice": "code",
+  "candidate": "bpe_120k",
+  "tok_word": 3.254,
+  "tok_kb": 311.4
  },
  {
   "slice": "code",
