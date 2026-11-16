@@ -1,0 +1,21 @@
+{
+ "trainer": "HF tokenizers",
+ "version": "0.23.3",
+ "sizes": {
+  "65536": {
+   "sec": 836,
+   "vocab_actual": 65536,
+   "path": "tokenizers/bpe_64k/tokenizer.json"
+  },
+  "100000": {
+   "sec": 814,
+   "vocab_actual": 100000,
+   "path": "tokenizers/bpe_97k/tokenizer.json"
+  },
+  "130000": {
+   "sec": 796,
+   "vocab_actual": 130000,
+   "path": "tokenizers/bpe_126k/tokenizer.json"
+  }
+ }
+}
