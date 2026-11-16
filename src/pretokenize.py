@@ -29,12 +29,19 @@ def sha256(p):
             h.update(b)
     return h.hexdigest()
 
+SKIP_DOCS = (len([f for f in os.listdir(SHARDS) if f.endswith(".json")])
+             * SHARD_DOCS)
+
 def docs_iter():
+    n = 0
     for fn in sorted(os.listdir(CORPUS)):
         if fn.endswith(".txt"):
             text = open(os.path.join(CORPUS, fn), encoding="utf-8").read()
             for d in text.split("\n\n"):
                 if d.strip():
+                    if n < SKIP_DOCS:
+                        n += 1
+                        continue
                     yield d
 
 man = {"seed": SEED, "tokenizer_sha256": sha256(TOK), "shards": []}
