@@ -1,0 +1,90 @@
+{
+ "seed": 20261116,
+ "target_GB": 15,
+ "strata": {
+  "ru_lang": {
+   "quota_frac": 0.62,
+   "bytes": 8260892665,
+   "units": 2723531,
+   "sources": [
+    {
+     "file": "/Users/roman/проекты/t-mini/data/mix/lang_ru_fineweb2.jsonl",
+     "sha256_head": "f6177181aab08960"
+    }
+   ]
+  },
+  "en_lang": {
+   "quota_frac": 0.2,
+   "bytes": 3221230059,
+   "units": 847083,
+   "sources": [
+    {
+     "file": "/Users/roman/проекты/t-mini/data/mix/lang_en_fineweb_edu.jsonl",
+     "sha256_head": "b3a56647fb11f6ab"
+    }
+   ]
+  },
+  "math": {
+   "quota_frac": 0.05,
+   "bytes": 332167058,
+   "units": 499963,
+   "sources": [
+    {
+     "file": "/Users/roman/проекты/t-mini/data/mix/reason_metamathqa_en.jsonl",
+     "sha256_head": "ea58290ef90795e0"
+    },
+    {
+     "file": "/Users/roman/проекты/t-mini/data/mix/logic_aqua_rat_en.jsonl",
+     "sha256_head": "5a0dbf85ccff98e9"
+    },
+    {
+     "file": "/Users/roman/проекты/t-mini/data/mix/logic_math_en.jsonl",
+     "sha256_head": "df3e64e98c85a293"
+    }
+   ]
+  },
+  "ru_reason": {
+   "quota_frac": 0.01,
+   "bytes": 4224926,
+   "units": 7473,
+   "sources": [
+    {
+     "file": "/Users/roman/проекты/t-mini/data/mix/reason_gsm8k_ru.jsonl",
+     "sha256_head": "c057d4208172462a"
+    }
+   ]
+  },
+  "traces": {
+   "quota_frac": 0.08,
+   "bytes": 85727354,
+   "units": 90673,
+   "sources": [
+    {
+     "file": "/Users/roman/проекты/t-mini/data/traces_wd.jsonl",
+     "sha256_head": "93c6635ea18c9ceb"
+    },
+    {
+     "file": "/Users/roman/проекты/t-mini/data/traces_mass.jsonl",
+     "sha256_head": "261ab1e55e3cfa20"
+    },
+    {
+     "file": "/Users/roman/проекты/t-mini/data/traces_teacher.jsonl",
+     "sha256_head": "b7461c368b5a7a66"
+    }
+   ]
+  },
+  "code": {
+   "quota_frac": 0.04,
+   "bytes": 32715868,
+   "units": 1804,
+   "sources": [
+    {
+     "file": "/opt/homebrew/Cellar/python@3.12/3.12.16/Frameworks/Python.framework/Versions/3.12/lib/python3.12",
+     "sha256_head": "dir"
+    }
+   ]
+  }
+ },
+ "total_bytes": 11936957930,
+ "sec": 123
+}
