@@ -1,0 +1,11 @@
+{
+ "tokenizer": "bpe_120k",
+ "sha256": "fcef1b6b7a073e672af36ddc44f1b93f1d8cb9a32fbcee7ab504955a36657763",
+ "vocab": 120000,
+ "round_trip_10k": "10000/10000",
+ "unk": null,
+ "determinism": "bit-for-bit OK",
+ "seed": 20261116,
+ "tokenizers_lib": "0.23.3",
+ "corpus_manifest": 20261116
+}
