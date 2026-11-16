@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Т-3 (реестр п.14): претокенизация корпуса словарём 120K -> uint32-мmap-шарды.
+Форматы: data/shards/shard_NNN.u32 (mmap-runtime, плоские токены) + shard_NNN.json
+(границы документов); zstd-архив копия (хранение/передача). Сид пинится, шарды
+бит-сравнимы между прогонами. Манифест: sha256 каждого шарда, токенов, документов."""
+import hashlib, json, os, time, zstandard as zstd
+import numpy as np
+from tokenizers import Tokenizer
+
+T3 = "/Users/roman/проекты/t3"
+CORPUS = f"{T3}/data/corpus"
+SHARDS = f"{T3}/data/shards"
+TOK = f"{T3}/tokenizers/bpe_117k/tokenizer.json"
+SEED = 20261116
+SHARD_DOCS = 20000          # документов на шард
+BATCH = 4096
+os.makedirs(SHARDS, exist_ok=True)
+
+tok = Tokenizer.from_file(TOK)
+tok.model  # noqa
+import tokenizers
+if hasattr(tok, "enable_padding"):
+    pass
+
+def sha256(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 22), b""):
+            h.update(b)
+    return h.hexdigest()
+
+def docs_iter():
+    for fn in sorted(os.listdir(CORPUS)):
+        if fn.endswith(".txt"):
+            text = open(os.path.join(CORPUS, fn), encoding="utf-8").read()
+            for d in text.split("\n\n"):
+                if d.strip():
+                    yield d
+
+man = {"seed": SEED, "tokenizer_sha256": sha256(TOK), "shards": []}
+t0 = time.time()
+buf, starts, lens, n_docs, n_shards, total_tokens = [], [], [], 0, 0, 0
+
+def flush_shard():
+    global buf, starts, lens, n_docs, n_shards, total_tokens
+    if not buf:
+        return
+    arr = np.concatenate(buf).astype(np.uint32)
+    base = f"{SHARDS}/shard_{n_shards:05d}"
+    arr.tofile(base + ".u32")
+    meta = {"start": 0, "docs": [{"start": int(s), "len": int(l)}
+                                 for s, l in zip(starts, lens)]}
+    json.dump(meta, open(base + ".json", "w"))
+    cctx = zstd.ZstdCompressor(level=19)
+    with open(base + ".u32", "rb") as fi, open(base + ".u32.zst", "wb") as fo:
+        cctx.copy_stream(fi, fo)
+    man["shards"].append({"n": n_shards, "tokens": int(len(arr)),
+                          "docs": len(lens),
+                          "sha256_u32": sha256(base + ".u32"),
+                          "sha256_zst": sha256(base + ".u32.zst")})
+    total_tokens += len(arr)
+    print(f"shard {n_shards}: {len(arr)} ток, {len(lens)} док, "
+          f"{time.time()-t0:.0f}с", flush=True)
+    buf, starts, lens, n_docs = [], [], [], 0
+    n_shards += 1
+
+batch = []
+for d in docs_iter():
+    batch.append(d)
+    if len(batch) >= BATCH:
+        encs = tok.encode_batch(batch)
+        pos = sum(len(x) for x in buf) if buf else 0
+        for e in encs:
+            a = np.array(e.ids, dtype=np.uint32)
+            buf.append(a)
+            starts.append(pos)
+            lens.append(len(a))
+            pos += len(a)
+        n_docs += len(batch)
+        batch = []
+        if n_docs >= SHARD_DOCS:
+            flush_shard()
+if batch:
+    encs = tok.encode_batch(batch)
+    pos = sum(len(x) for x in buf) if buf else 0
+    for e in encs:
+        a = np.array(e.ids, dtype=np.uint32)
+        buf.append(a)
+        starts.append(pos)
+        lens.append(len(a))
+        pos += len(a)
+    n_docs += len(batch)
+flush_shard()
+
+man["total_tokens"] = int(total_tokens)
+man["total_shards"] = n_shards
+man["sec"] = round(time.time() - t0)
+json.dump(man, open(f"{T3}/manifest/shards_manifest.json", "w"),
+          ensure_ascii=False, indent=1)
+print(f"SHARDS-DONE: {n_shards} шардов, {total_tokens/1e6:.0f}M токенов, "
+      f"{man['sec']}с")
