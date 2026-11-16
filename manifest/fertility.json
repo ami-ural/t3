@@ -1,0 +1,98 @@
+[
+ {
+  "slice": "ru_web",
+  "candidate": "bpe_65k",
+  "tok_word": 1.721,
+  "tok_kb": 129.4
+ },
+ {
+  "slice": "ru_web",
+  "candidate": "bpe_100k",
+  "tok_word": 1.636,
+  "tok_kb": 123.0
+ },
+ {
+  "slice": "ru_web",
+  "candidate": "bpe_130k",
+  "tok_word": 1.589,
+  "tok_kb": 119.5
+ },
+ {
+  "slice": "ru_web",
+  "candidate": "aliceai",
+  "tok_word": 1.725,
+  "tok_kb": 129.7
+ },
+ {
+  "slice": "en_web",
+  "candidate": "bpe_65k",
+  "tok_word": 1.487,
+  "tok_kb": 236.3
+ },
+ {
+  "slice": "en_web",
+  "candidate": "bpe_100k",
+  "tok_word": 1.43,
+  "tok_kb": 227.1
+ },
+ {
+  "slice": "en_web",
+  "candidate": "bpe_130k",
+  "tok_word": 1.4,
+  "tok_kb": 222.4
+ },
+ {
+  "slice": "en_web",
+  "candidate": "aliceai",
+  "tok_word": 1.448,
+  "tok_kb": 230.1
+ },
+ {
+  "slice": "ru_math",
+  "candidate": "bpe_65k",
+  "tok_word": 1.719,
+  "tok_kb": 128.0
+ },
+ {
+  "slice": "ru_math",
+  "candidate": "bpe_100k",
+  "tok_word": 1.634,
+  "tok_kb": 121.7
+ },
+ {
+  "slice": "ru_math",
+  "candidate": "bpe_130k",
+  "tok_word": 1.587,
+  "tok_kb": 118.2
+ },
+ {
+  "slice": "ru_math",
+  "candidate": "aliceai",
+  "tok_word": 1.724,
+  "tok_kb": 128.4
+ },
+ {
+  "slice": "code",
+  "candidate": "bpe_65k",
+  "tok_word": 3.465,
+  "tok_kb": 331.6
+ },
+ {
+  "slice": "code",
+  "candidate": "bpe_100k",
+  "tok_word": 3.317,
+  "tok_kb": 317.4
+ },
+ {
+  "slice": "code",
+  "candidate": "bpe_130k",
+  "tok_word": 3.23,
+  "tok_kb": 309.1
+ },
+ {
+  "slice": "code",
+  "candidate": "aliceai",
+  "tok_word": 3.105,
+  "tok_kb": 297.1
+ }
+]
