@@ -67,7 +67,7 @@ for size in SIZES:
     # мини-стекляшка сразу (полная приёмка — этап 4)
     s = "Тест 12345: молекула AsH3 и дата 14.09.2026!\n<|fetch|>запрос к памяти</fetch|>"
     enc = tok.encode(s)
-    rt = tok.decode(enc.ids)
+    rt = tok.decode(enc.ids, skip_special_tokens=False)
     assert rt == s, f"round-trip сломан: {rt!r}"
     assert enc.ids.count(vocab.get("<|unk|>", -1)) == 0
     print(f"  стекляшка: round-trip OK, токенов {len(enc.ids)}", flush=True)
