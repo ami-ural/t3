@@ -1,0 +1,48 @@
+{
+ "seed": 20261116,
+ "tokenizer_sha256": "fcef1b6b7a073e672af36ddc44f1b93f1d8cb9a32fbcee7ab504955a36657763",
+ "shards": [
+  {
+   "n": 0,
+   "tokens": 1940461,
+   "docs": 20480,
+   "sha256_u32": "e4d134ac861f9c02575c97face50f398305f952537823e21f3b9366e3bb1eeb2",
+   "sha256_zst": "259c3a278c74c9c6a9ae79a75dd7184e6628447707b8602bcb4dd05cb7567521"
+  },
+  {
+   "n": 1,
+   "tokens": 1711954,
+   "docs": 20480,
+   "sha256_u32": "248e712a46613c65848747465ee7031613291cfe76e3fbb31e6c000f8863bac3",
+   "sha256_zst": "2bd482f7dd0fea748649d3d36eccf068cb7fd1c24d98e24f8e45f2b1c2697027"
+  },
+  {
+   "n": 2,
+   "tokens": 1929405,
+   "docs": 20480,
+   "sha256_u32": "bb824ba4990dd137eea89561049b9bfe18bb32d8c5fde75481c76c4b6f4c58da",
+   "sha256_zst": "9f2d43712eb5ff9f49dc52f1bfad250655f708356460e944fca1e15cd696a26b"
+  },
+  {
+   "n": 3,
+   "tokens": 1637296,
+   "docs": 20480,
+   "sha256_u32": "1341e31049ca18deb3a0e89ef3f7de21b27e2fbacf3370f68845901501659deb",
+   "sha256_zst": "437928bc276b1bee661ae69b3708615c03ee495745d0470782708131c23b0512"
+  },
+  {
+   "n": 4,
+   "tokens": 1436029,
+   "docs": 20480,
+   "sha256_u32": "152eafe4b4f8b7b1e63968d2f597ab5e235fc4034c481fa85c6da4e56cd23a24",
+   "sha256_zst": "8330adaf07969bf730d7d36e5339e475ee651b6243620f93fbff32ad8dd95ad3"
+  },
+  {
+   "n": 5,
+   "tokens": 1334859,
+   "docs": 20480,
+   "sha256_u32": "b4780d0777e919c4378c05361b0a9a9d16b118c290b1b1c9089963904c2b370e",
+   "sha256_zst": "b6c44d3c72094197d95b9d3566b4e5442915ac5d0165688e5417ddcdff15631b"
+  }
+ ]
+}

@@ -29,8 +29,8 @@ def sha256(p):
             h.update(b)
     return h.hexdigest()
 
-SKIP_DOCS = (len([f for f in os.listdir(SHARDS) if f.endswith(".json")])
-             * SHARD_DOCS)
+DONE_SHARDS = len([f for f in os.listdir(SHARDS) if f.endswith(".json")])
+SKIP_DOCS = DONE_SHARDS * SHARD_DOCS
 
 def docs_iter():
     n = 0
@@ -45,26 +45,33 @@ def docs_iter():
                     yield d
 
 man = {"seed": SEED, "tokenizer_sha256": sha256(TOK), "shards": []}
+n_shards = DONE_SHARDS
 t0 = time.time()
 buf, starts, lens, n_docs, n_shards, total_tokens = [], [], [], 0, 0, 0
 
 def flush_shard():
     global buf, starts, lens, n_docs, n_shards, total_tokens
+    n_shards += DONE_SHARDS if False else 0  # no-op
     if not buf:
         return
     arr = np.concatenate(buf).astype(np.uint32)
     base = f"{SHARDS}/shard_{n_shards:05d}"
-    arr.tofile(base + ".u32")
+    tmp = base + ".tmp"
+    arr.tofile(tmp + ".u32")
     meta = {"start": 0, "docs": [{"start": int(s), "len": int(l)}
                                  for s, l in zip(starts, lens)]}
-    json.dump(meta, open(base + ".json", "w"))
+    json.dump(meta, open(tmp + ".json", "w"))
     cctx = zstd.ZstdCompressor(level=19)
-    with open(base + ".u32", "rb") as fi, open(base + ".u32.zst", "wb") as fo:
+    with open(tmp + ".u32", "rb") as fi, open(tmp + ".u32.zst", "wb") as fo:
         cctx.copy_stream(fi, fo)
+    for ext in (".u32", ".json", ".u32.zst"):
+        os.replace(tmp + ext, base + ext)
     man["shards"].append({"n": n_shards, "tokens": int(len(arr)),
                           "docs": len(lens),
                           "sha256_u32": sha256(base + ".u32"),
                           "sha256_zst": sha256(base + ".u32.zst")})
+    json.dump(man, open(f"{T3}/manifest/shards_manifest.json", "w"),
+              ensure_ascii=False, indent=1)
     total_tokens += len(arr)
     print(f"shard {n_shards}: {len(arr)} ток, {len(lens)} док, "
           f"{time.time()-t0:.0f}с", flush=True)
