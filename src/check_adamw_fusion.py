@@ -13,14 +13,13 @@ def probe(n_params, iters=20):
     tree = {"w": mx.random.normal((n_params // 2, 2)).astype(mx.float16)}
     g = {"w": mx.random.normal((n_params // 2, 2)).astype(mx.float16)}
     opt = optim.AdamW(learning_rate=1e-4)
-    opt.state = {"w": {"m": mx.zeros_like(tree["w"]), "v": mx.zeros_like(tree["w"]),
-                        "t": mx.array(1)}}
+    opt.update({"w": tree["w"]}, {"w": g["w"]})   # естественная инициализация state
     mx.eval(tree, g, opt.state)
     theory_bytes = n_params * 2 * 6          # w,g,m,v чтение + w,m,v запись (FP16)
     t0 = time.time()
     for _ in range(iters):
         opt.update({"w": tree["w"]}, {"w": g["w"]})
-        mx.eval(opt.state)
+        mx.eval(tree, opt.state)
     dt = (time.time() - t0) / iters
     eff = theory_bytes / dt / 1e9
     print(f"параметров {n_params/1e9:.2f}B: шаг {dt*1e3:.1f} мс, "

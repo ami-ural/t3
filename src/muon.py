@@ -37,6 +37,7 @@ class Muon(optim.Optimizer):
         self.ns_steps = ns_steps
         self.weight_decay = weight_decay
         self.aux_lr = aux_lr
+        self.split_qkv = split_qkv
 
     def _is_muon(self, p):
         return p.ndim == 2 and min(p.shape) >= 16
