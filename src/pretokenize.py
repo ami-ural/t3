@@ -34,8 +34,30 @@ def sha256(p):
             h.update(b)
     return h.hexdigest()
 
-DONE_SHARDS = len([f for f in os.listdir(SHARDS) if f.endswith(".json")])
+# манифест: пересборка с диска (идемпотентно, переживает смерти процесса)
+def rebuild_from_disk():
+    out = []
+    for f in sorted(os.listdir(SHARDS)):
+        if not f.endswith(".json"):
+            continue
+        base = f"{SHARDS}/{f[:-5]}"
+        meta = json.load(open(base + ".json"))
+        toks = sum(d["len"] for d in meta["docs"])
+        rec = {"n": int(f[:-5].split("_")[1]), "tokens": toks,
+               "docs": len(meta["docs"]), "sha256_u32": sha256(base + ".u32")}
+        if os.path.exists(base + ".u32.zst"):
+            rec["sha256_zst"] = sha256(base + ".u32.zst")
+        out.append(rec)
+    return out
+
+man = {"seed": SEED, "tokenizer_sha256": sha256(TOK), "shards": rebuild_from_disk()}
+DONE_SHARDS = len(man["shards"])
 SKIP_DOCS = DONE_SHARDS * SHARD_DOCS
+json.dump(man, open(f"{T3}/manifest/shards_manifest.json", "w"),
+          ensure_ascii=False, indent=1)
+print(f"resume: DONE_SHARDS={DONE_SHARDS} SKIP_DOCS={SKIP_DOCS} n_shards стартует с {DONE_SHARDS}", flush=True)
+assert n_shards == DONE_SHARDS, "порядок инициализации сломан"
+print(f"resume: {DONE_SHARDS} шардов с диска", flush=True)
 
 def docs_iter():
     n = 0
@@ -49,10 +71,9 @@ def docs_iter():
                         continue
                     yield d
 
-man = {"seed": SEED, "tokenizer_sha256": sha256(TOK), "shards": []}
-n_shards = DONE_SHARDS
 t0 = time.time()
 buf, starts, lens, n_docs, n_shards, total_tokens = [], [], [], 0, 0, 0
+n_shards = DONE_SHARDS   # ПОСЛЕ кортежа, иначе обнуление
 
 def flush_shard():
     global buf, starts, lens, n_docs, n_shards, total_tokens
