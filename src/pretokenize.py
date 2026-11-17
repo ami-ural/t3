@@ -56,7 +56,6 @@ SKIP_DOCS = DONE_SHARDS * SHARD_DOCS
 json.dump(man, open(f"{T3}/manifest/shards_manifest.json", "w"),
           ensure_ascii=False, indent=1)
 print(f"resume: DONE_SHARDS={DONE_SHARDS} SKIP_DOCS={SKIP_DOCS} n_shards стартует с {DONE_SHARDS}", flush=True)
-assert n_shards == DONE_SHARDS, "порядок инициализации сломан"
 print(f"resume: {DONE_SHARDS} шардов с диска", flush=True)
 
 def docs_iter():
@@ -74,6 +73,7 @@ def docs_iter():
 t0 = time.time()
 buf, starts, lens, n_docs, n_shards, total_tokens = [], [], [], 0, 0, 0
 n_shards = DONE_SHARDS   # ПОСЛЕ кортежа, иначе обнуление
+assert n_shards == DONE_SHARDS and SKIP_DOCS == DONE_SHARDS * SHARD_DOCS, "init сломан"
 
 def flush_shard():
     global buf, starts, lens, n_docs, n_shards, total_tokens

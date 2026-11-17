@@ -184,3 +184,7 @@ Traceback (most recent call last):
     assert n_shards == DONE_SHARDS, "порядок инициализации сломан"
            ^^^^^^^^
 NameError: name 'n_shards' is not defined
+resume: DONE_SHARDS=127 SKIP_DOCS=2540000 n_shards стартует с 127
+resume: 127 шардов с диска
+shard 127: 12096569 ток, 20480 док, 93с
+shard 128: 11357273 ток, 20480 док, 95с
