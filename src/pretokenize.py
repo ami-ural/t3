@@ -3,7 +3,12 @@
 Форматы: data/shards/shard_NNN.u32 (mmap-runtime, плоские токены) + shard_NNN.json
 (границы документов); zstd-архив копия (хранение/передача). Сид пинится, шарды
 бит-сравнимы между прогонами. Манифест: sha256 каждого шарда, токенов, документов."""
-import hashlib, json, os, time, zstandard as zstd
+import hashlib, json, os, time
+MAKE_ZST = "--zst" in os.sys.argv
+try:
+    import zstandard as zstd
+except Exception:
+    zstd = None
 import numpy as np
 from tokenizers import Tokenizer
 
@@ -61,15 +66,17 @@ def flush_shard():
     meta = {"start": 0, "docs": [{"start": int(s), "len": int(l)}
                                  for s, l in zip(starts, lens)]}
     json.dump(meta, open(tmp + ".json", "w"))
-    cctx = zstd.ZstdCompressor(level=9)
-    with open(tmp + ".u32", "rb") as fi, open(tmp + ".u32.zst", "wb") as fo:
-        cctx.copy_stream(fi, fo)
-    for ext in (".u32", ".json", ".u32.zst"):
+    if MAKE_ZST and zstd is not None:
+        cctx = zstd.ZstdCompressor(level=9)
+        with open(tmp + ".u32", "rb") as fi, open(tmp + ".u32.zst", "wb") as fo:
+            cctx.copy_stream(fi, fo)
+    for ext in ((".u32", ".json") + ((".u32.zst",) if MAKE_ZST else ())):
         os.replace(tmp + ext, base + ext)
-    man["shards"].append({"n": n_shards, "tokens": int(len(arr)),
-                          "docs": len(lens),
-                          "sha256_u32": sha256(base + ".u32"),
-                          "sha256_zst": sha256(base + ".u32.zst")})
+    rec = {"n": n_shards, "tokens": int(len(arr)), "docs": len(lens),
+           "sha256_u32": sha256(base + ".u32")}
+    if MAKE_ZST:
+        rec["sha256_zst"] = sha256(base + ".u32.zst")
+    man["shards"].append(rec)
     json.dump(man, open(f"{T3}/manifest/shards_manifest.json", "w"),
               ensure_ascii=False, indent=1)
     total_tokens += len(arr)
