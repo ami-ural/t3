@@ -61,7 +61,7 @@ def flush_shard():
     meta = {"start": 0, "docs": [{"start": int(s), "len": int(l)}
                                  for s, l in zip(starts, lens)]}
     json.dump(meta, open(tmp + ".json", "w"))
-    cctx = zstd.ZstdCompressor(level=19)
+    cctx = zstd.ZstdCompressor(level=9)
     with open(tmp + ".u32", "rb") as fi, open(tmp + ".u32.zst", "wb") as fo:
         cctx.copy_stream(fi, fo)
     for ext in (".u32", ".json", ".u32.zst"):
