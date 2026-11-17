@@ -29,7 +29,7 @@ def _ns(G, steps=5):
 
 class Muon(optim.Optimizer):
     def __init__(self, learning_rate=0.02, momentum=0.95, nesterov=True,
-                 ns_steps=5, weight_decay=0.0, aux_lr=3e-4):
+                 ns_steps=5, weight_decay=0.0, aux_lr=3e-4, split_qkv=True):
         super().__init__()
         self.learning_rate = learning_rate
         self.momentum = momentum
@@ -57,7 +57,13 @@ class Muon(optim.Optimizer):
         buf = state.get("buf", mx.zeros_like(gradient))
         buf = self.momentum * buf + (1 - self.momentum) * gradient   # EMA-моментум (канон)
         g = (1 - self.momentum) * gradient + self.momentum * buf if self.nesterov else buf
-        O = _ns(g.astype(mx.bfloat16), self.ns_steps).astype(mx.float32)
+        if self.split_qkv and g.shape[1] == 3 * g.shape[0]:          # fused QKV (v2.7)
+            d = g.shape[0]
+            parts = [_ns(g[:, i*d:(i+1)*d].astype(mx.bfloat16), self.ns_steps)
+                     for i in range(3)]
+            O = mx.concatenate(parts, axis=1).astype(mx.float32)
+        else:
+            O = _ns(g.astype(mx.bfloat16), self.ns_steps).astype(mx.float32)
         m_, n_ = parameter.shape
         scale = max(1.0, m_ / n_) ** 0.5          # шкала Keller (Moonlight-вариант 0.2*sqrt(max) — флагом)
         upd = scale * O

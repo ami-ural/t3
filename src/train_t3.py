@@ -186,9 +186,22 @@ signal.signal(signal.SIGINT, lambda s, f: STOP.update(asked=True))
 WU = max(1, int(0.01 * (TOTAL or 10000)))
 t_run = time.time()
 while TOTAL is None or state["step"] < TOTAL:
-    lr_now = LR * min(1.0, (state["step"] + 1) / WU) * \
-        (0.5 * (1 + math.cos(math.pi * max(0, state["step"] - WU) /
-                              max(1, (TOTAL or 10000) - WU))))
+    sched = cfg.get("schedule", "cosine")
+    if sched == "wsd":
+        decay_frac = cfg.get("wsd_decay_frac", 0.2)
+        d_start = int((TOTAL or 10000) * (1 - decay_frac))
+        if state["step"] < WU:
+            f = (state["step"] + 1) / WU
+        elif state["step"] < d_start:
+            f = 1.0
+        else:
+            x = (state["step"] - d_start) / max(1, (TOTAL or 10000) - d_start)
+            f = 0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * x))   # к 0.1 LR
+        lr_now = LR * f
+    else:
+        lr_now = LR * min(1.0, (state["step"] + 1) / WU) * \
+            (0.5 * (1 + math.cos(math.pi * max(0, state["step"] - WU) /
+                                  max(1, (TOTAL or 10000) - WU))))
     opt.learning_rate = lr_now
     t0 = time.time()
     acc, ls = None, []
