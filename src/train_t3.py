@@ -127,8 +127,17 @@ class T3(nn.Module):
 
 model = T3(V, DIM, NLAYERS, NHEADS, KVH, DFF)
 mx.eval(model.parameters())
-from mlx_lm.tuner.trainer import grad_checkpoint
-grad_checkpoint(model.blocks[0])   # класс-патч: чекпоинтинг всех 38 слоёв (память)
+_ck = int(cfg.get("ckpt_every_layer", 1))
+if _ck == 1:
+    from mlx_lm.tuner.trainer import grad_checkpoint
+    grad_checkpoint(model.blocks[0])   # класс-патч: все слои
+elif _ck > 1:
+    class CK(nn.Module):
+        def __init__(self, b): super().__init__(); self.b = b
+        def __call__(self, x): return mx.checkpoint(self.b)(x)
+    model.blocks = [b if (i % _ck) else CK(b)
+                    for i, b in enumerate(model.blocks)]
+    print(f"чекпоинтинг каждого {_ck}-го слоя", flush=True)
 print(f"параметров: {sum(int(a.size) for _, a in mxu.tree_flatten(model.parameters()))/1e9:.2f}B",
       flush=True)
 
@@ -226,6 +235,7 @@ if a.resume:
 STOP = {"asked": False}
 signal.signal(signal.SIGTERM, lambda s, f: STOP.update(asked=True))
 signal.signal(signal.SIGINT, lambda s, f: STOP.update(asked=True))
+PROF = bool(os.environ.get("T3_PROF"))   # микроскоп шага: события prof в events.jsonl
 
 WU = max(1, int(0.01 * (TOTAL or 10000)))
 t_run = time.time()
@@ -249,17 +259,22 @@ while TOTAL is None or state["step"] < TOTAL:
     opt.learning_rate = lr_now
     t0 = time.time()
     acc, ls = None, []
+    t_data = t_lag = 0.0
     for _ in range(NACC):
-        ids = data.batch(MICROBS, CTX)
+        td = time.time(); ids = data.batch(MICROBS, CTX); t_data += time.time() - td
+        tl = time.time()
         loss, grads = lag(model.parameters() if a.compile else model, ids)
         ls.append(float(loss))
         acc = grads if acc is None else mxu.tree_map(lambda x, y: x + y, acc, grads)
         mx.eval(acc)
+        t_lag += time.time() - tl
         del ids, grads
         mx.clear_cache()
     acc = mxu.tree_map(lambda g: g / NACC, acc)
+    to = time.time()
     opt.update(model, acc)
     mx.eval(model.parameters(), opt.state)
+    t_opt = time.time() - to
     del acc
     mx.clear_cache()
     state["step"] += 1
@@ -267,6 +282,9 @@ while TOTAL is None or state["step"] < TOTAL:
     dt = time.time() - t0
     log({"event": "step", "step": state["step"], "loss": round(sum(ls)/len(ls), 3),
          "lr": lr_now, "sec": round(dt, 1)})
+    if PROF:
+        log({"event": "prof", "step": state["step"], "data": round(t_data, 1),
+             "lag": round(t_lag, 1), "opt": round(t_opt, 1)})
     if state["step"] % 20 == 0:
         print(f"  step {state['step']}: loss {sum(ls)/len(ls):.3f}, "
               f"{dt:.1f}с", flush=True)
