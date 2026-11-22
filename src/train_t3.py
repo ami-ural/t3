@@ -49,7 +49,15 @@ def sha256_file(path):
             h.update(b)
     return h.hexdigest()
 
-# ---- нативно-тернарный слой (латент FP16, STE) ----
+# ---- нативно-тернарный слой (латент FP16, STE; опция annealing λ: 0→1) ----
+QANNEAL = {"frac": None, "total": 0, "step": 0}
+
+def _qlambda():
+    if not QANNEAL["frac"]:
+        return 1.0
+    k = int(QANNEAL["frac"] * QANNEAL["total"])
+    return min(1.0, (QANNEAL["step"] + 1) / max(1, k))
+
 class T3Linear(nn.Module):
     def __init__(self, d_in, d_out):
         super().__init__()
@@ -59,6 +67,9 @@ class T3Linear(nn.Module):
         w = self.latent.astype(mx.float16)
         alpha = mx.mean(mx.abs(w), axis=0, keepdims=True)      # per-output-channel
         w_q = alpha * mx.clip(mx.round(w / alpha), -1, 1)
+        lam = _qlambda()
+        if lam < 1.0:
+            w_q = (1.0 - lam) * w + lam * w_q                  # annealing
         w_used = w + mx.stop_gradient(w_q - w)                  # STE
         return x @ w_used
 
@@ -238,6 +249,8 @@ signal.signal(signal.SIGINT, lambda s, f: STOP.update(asked=True))
 PROF = bool(os.environ.get("T3_PROF"))   # микроскоп шага: события prof в events.jsonl
 
 WU = max(1, int(0.01 * (TOTAL or 10000)))
+QANNEAL["frac"] = cfg.get("quant_anneal_frac")
+QANNEAL["total"] = TOTAL or 10000
 t_run = time.time()
 while TOTAL is None or state["step"] < TOTAL:
     sched = cfg.get("schedule", "cosine")
@@ -257,6 +270,7 @@ while TOTAL is None or state["step"] < TOTAL:
             (0.5 * (1 + math.cos(math.pi * max(0, state["step"] - WU) /
                                   max(1, (TOTAL or 10000) - WU))))
     opt.learning_rate = lr_now
+    QANNEAL["step"] = state["step"]
     t0 = time.time()
     acc, ls = None, []
     t_data = t_lag = 0.0
