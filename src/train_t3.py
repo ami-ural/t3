@@ -286,10 +286,23 @@ while TOTAL is None or state["step"] < TOTAL:
     acc, ls = None, []
     t_data = t_lag = 0.0
     if LISA > 0:
-        full = dict(mxu.tree_flatten(model.parameters()))
-        frozen = {f"blocks.{i}.latent" for i in FR_ZONE
+        fr_set = {i for i in FR_ZONE
                   if ((i * 2654435761 + state["step"] * 40503) % 1000) < LISA * 1000}
-        active = {k: v for k, v in full.items() if k not in frozen}
+        def _filt(tree, prefix=""):
+            if isinstance(tree, dict):
+                out = {}
+                for k, v in tree.items():
+                    p = f"{prefix}.{k}" if prefix else k
+                    if p.endswith("latent") and p.startswith("blocks."):
+                        if int(p.split(".")[1]) in fr_set:
+                            continue                     # заморожен: ключ не несём
+                    out[k] = _filt(v, p) if isinstance(v, dict) else v
+                return out
+            if isinstance(tree, (list, tuple)):
+                return [_filt(v, f"{prefix}.{i}" if prefix else str(i))
+                        for i, v in enumerate(tree)]
+            return tree
+        active = _filt(model.parameters())
         def _loss_ap(ap, ids, _m=model):
             _m.update(ap)
             return loss_fn_seg(_m, ids)
