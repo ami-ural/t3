@@ -150,9 +150,9 @@ elif _ck > 1:
                     for i, b in enumerate(model.blocks)]
     print(f"чекпоинтинг каждого {_ck}-го слоя", flush=True)
 _seen, _psum = set(), 0
-for _, a in mxu.tree_flatten(model.parameters()):
-    if id(a) not in _seen:                      # tied head не считать дважды
-        _seen.add(id(a)); _psum += int(a.size)
+for _, _pa in mxu.tree_flatten(model.parameters()):
+    if id(_pa) not in _seen:                # tied head не считать дважды
+        _seen.add(id(_pa)); _psum += int(_pa.size)
 print(f"параметров: {_psum/1e9:.2f}B", flush=True)
 
 def loss_fn_seg(m, ids):
