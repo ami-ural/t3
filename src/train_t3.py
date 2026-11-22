@@ -26,6 +26,8 @@ p.add_argument("--steps", type=int, default=None)
 p.add_argument("--resume", action="store_true")
 p.add_argument("--ckpt-every", type=int, default=50)
 p.add_argument("--compile", action="store_true", help="mx.compile loss (update-паттерн, как Т-мини)")
+p.add_argument("--lisa-freeze", type=float, default=0.0,
+               help="LISA: доля слоёв с пропуском dW на шаге (ротация; 0=выкл; compile игнорируется)")
 a = p.parse_args()
 cfg = json.load(open(a.config))
 V, CTX, DIM, NLAYERS, NHEADS = (cfg[k] for k in
@@ -254,6 +256,12 @@ PROF = bool(os.environ.get("T3_PROF"))   # микроскоп шага: собы
 WU = max(1, int(0.01 * (TOTAL or 10000)))
 QANNEAL["frac"] = cfg.get("quant_anneal_frac")
 QANNEAL["total"] = TOTAL or 10000
+LISA = a.lisa_freeze
+if LISA > 0:
+    opt.init(model.parameters())      # полное состояние: ротация не рождает новые ключи
+    FR_ZONE = [i for i in range(4, NLAYERS - 4)]
+    print(f"LISA: dW-пропуск ~{LISA:.0%} слоёв зоны {FR_ZONE[0]}..{FR_ZONE[-1]}, ротация по шагам",
+          flush=True)
 t_run = time.time()
 while TOTAL is None or state["step"] < TOTAL:
     sched = cfg.get("schedule", "cosine")
@@ -277,10 +285,24 @@ while TOTAL is None or state["step"] < TOTAL:
     t0 = time.time()
     acc, ls = None, []
     t_data = t_lag = 0.0
+    if LISA > 0:
+        full = dict(mxu.tree_flatten(model.parameters()))
+        frozen = {f"blocks.{i}.latent" for i in FR_ZONE
+                  if ((i * 2654435761 + state["step"] * 40503) % 1000) < LISA * 1000}
+        active = {k: v for k, v in full.items() if k not in frozen}
+        def _loss_ap(ap, ids, _m=model):
+            _m.update(ap)
+            return loss_fn_seg(_m, ids)
+        lag_s = mx.value_and_grad(_loss_ap)
+    else:
+        lag_s, active = lag, None
     for _ in range(NACC):
         td = time.time(); ids = data.batch(MICROBS, CTX); t_data += time.time() - td
         tl = time.time()
-        loss, grads = lag(model.parameters() if a.compile else model, ids)
+        if LISA > 0:
+            loss, grads = lag_s(active, ids)
+        else:
+            loss, grads = lag(model.parameters() if a.compile else model, ids)
         ls.append(float(loss))
         acc = grads if acc is None else mxu.tree_map(lambda x, y: x + y, acc, grads)
         mx.eval(acc)
@@ -289,7 +311,10 @@ while TOTAL is None or state["step"] < TOTAL:
         mx.clear_cache()
     acc = mxu.tree_map(lambda g: g / NACC, acc)
     to = time.time()
-    opt.update(model, acc)
+    if LISA > 0:
+        model.update(opt.apply_gradients(acc, active))   # обновляются только активные пути
+    else:
+        opt.update(model, acc)
     mx.eval(model.parameters(), opt.state)
     t_opt = time.time() - to
     del acc
