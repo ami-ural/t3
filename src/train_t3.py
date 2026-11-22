@@ -25,6 +25,7 @@ p.add_argument("--config", default=f"{BASE}/manifest/t3_run_config.json")
 p.add_argument("--steps", type=int, default=None)
 p.add_argument("--resume", action="store_true")
 p.add_argument("--ckpt-every", type=int, default=50)
+p.add_argument("--compile", action="store_true", help="mx.compile loss (update-паттерн, как Т-мини)")
 a = p.parse_args()
 cfg = json.load(open(a.config))
 V, CTX, DIM, NLAYERS, NHEADS = (cfg[k] for k in
@@ -145,7 +146,13 @@ def loss_fn_seg(m, ids):
         nll = nll + lp.sum(); cnt += lp.size
     return nll / cnt
 
-lag = mx.value_and_grad(loss_fn_seg)
+if a.compile:
+    def _loss_c(params, ids, _m=model):
+        _m.update(params)
+        return loss_fn_seg(_m, ids)
+    lag = mx.value_and_grad(mx.compile(_loss_c))
+else:
+    lag = mx.value_and_grad(loss_fn_seg)
 opt = optim.AdamW(learning_rate=LR, betas=(0.9, 0.95),
                   weight_decay=0.1) if cfg.get("optimizer", "adamw") == "adamw" \
       else (_ for _ in ()).throw(RuntimeError("Muon: точка подключения v2.3"))
@@ -158,20 +165,25 @@ class ShardsData:
         self.shards = sorted(f"{BASE}/data/shards/{f}"
                              for f in os.listdir(f"{BASE}/data/shards")
                              if f.endswith(".u32"))
+        self._meta = {}
+    def _shard(self, sh):
+        if sh not in self._meta:
+            self._meta = {sh: json.load(open(sh[:-4] + ".json"))}  # кэш 1 шарда
+        return self._meta[sh]
     def batch(self, n, ctx):
         out = []
         while len(out) < n:
             sh = self.rng.choice(self.shards)
-            meta = json.load(open(sh[:-4] + ".json"))
-            docs = meta["docs"]
+            meta = self._shard(sh)["docs"]
             arr = np.memmap(sh, dtype=np.uint32, mode="r")
             ids = []
-            while len(ids) < ctx and docs:
-                d = docs.pop(self.rng.randrange(len(docs)))
-                ids += arr[d["start"]:d["start"] + d["len"]].tolist()
-                ids.append(1)   # <|eos|> между документами
-            out.append((ids + [0] * ctx)[:ctx])
-        return mx.array(np.array(out, dtype="int32"))
+            while len(ids) < ctx and meta:
+                d = meta[self.rng.randrange(len(meta))]
+                ids.append(arr[d["start"]: d["start"] + d["len"]])
+                ids.append(np.array([1], dtype=np.uint32))
+            ids = np.concatenate(ids)[:ctx]
+            out.append(np.pad(ids, (0, ctx - len(ids))))
+        return mx.array(np.stack(out).astype("int32"))
 
 data = ShardsData(cfg.get("data_seed", 20261116))
 state = {"step": 0, "tok": 0}
@@ -239,7 +251,7 @@ while TOTAL is None or state["step"] < TOTAL:
     acc, ls = None, []
     for _ in range(NACC):
         ids = data.batch(MICROBS, CTX)
-        loss, grads = lag(model, ids)
+        loss, grads = lag(model.parameters() if a.compile else model, ids)
         ls.append(float(loss))
         acc = grads if acc is None else mxu.tree_map(lambda x, y: x + y, acc, grads)
         mx.eval(acc)

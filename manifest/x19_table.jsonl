@@ -8,3 +8,4 @@
 {"t": "2026-11-22 21:37:22", "stage": "run2-baseline", "note": "run2 остановлен штатно (степ 9) для пробы №0 пайплайна — не инцидент"}
 {"t": "2026-11-22 22:07:17", "stage": "probe0-pipe", "median_sec": 251.3, "tok_s": 522, "K_x19_vs_plan750": 0.7, "step": 10, "note": "векторизация пайплайна; wall≈self (паузы убиты); loss пробы не сравним (короткий LR)"}
 {"t": "2026-11-22 22:37:27", "stage": "probe1-mb4n8", "median_sec": 274.5, "tok_s": 477, "K_x19_vs_plan750": 0.6, "step": 4, "note": "microbs4/nacc8 vs база 251с: ПРОИГРЫШ"}
+{"t": "2026-11-22 22:51:01", "stage": "probe2-compile", "median_sec": null, "tok_s": null, "note": "ОТРИЦАТЕЛЬНЫЙ: зависание в трассировке compile+grad_checkpoint (0 шагов за 25 мин, процесс 1.3% CPU) — аборт"}
