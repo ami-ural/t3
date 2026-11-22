@@ -126,6 +126,8 @@ class T3(nn.Module):
 
 model = T3(V, DIM, NLAYERS, NHEADS, KVH, DFF)
 mx.eval(model.parameters())
+from mlx_lm.tuner.trainer import grad_checkpoint
+grad_checkpoint(model.blocks[0])   # класс-патч: чекпоинтинг всех 38 слоёв (память)
 print(f"параметров: {sum(int(a.size) for _, a in mxu.tree_flatten(model.parameters()))/1e9:.2f}B",
       flush=True)
 
