@@ -76,7 +76,8 @@ class Block(nn.Module):
         q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
         att = mx.fast.scaled_dot_product_attention(q.transpose(0, 2, 1, 3),
                                                    k.transpose(0, 2, 1, 3),
-                                                   v.transpose(0, 2, 1, 3))
+                                                   v.transpose(0, 2, 1, 3),
+                                                   scale=q.shape[-1] ** -0.5)
         att = att.transpose(0, 2, 1, 3).reshape(*x.shape[:2], -1)
         x = x + self.proj(att)
         return x + self.down(self.up(self.ln2(x)))
@@ -96,7 +97,7 @@ class T3(nn.Module):
 
 model = T3(V, DIM, NLAYERS, NHEADS)
 mx.eval(model.parameters())
-print(f"параметров: {sum(int(x.size) for x in mxu.tree_leaves(model.parameters()))/1e9:.2f}B",
+print(f"параметров: {sum(int(a.size) for _, a in mxu.tree_flatten(model.parameters()))/1e9:.2f}B",
       flush=True)
 
 def loss_fn_seg(m, ids):
