@@ -29,6 +29,7 @@ a = p.parse_args()
 cfg = json.load(open(a.config))
 V, CTX, DIM, NLAYERS, NHEADS = (cfg[k] for k in
     ("vocab", "ctx", "dim", "layers", "heads"))
+KVH, DFF = cfg.get("kv_heads", NHEADS), cfg.get("d_ff", 4 * DIM)
 MICROBS, NACC, NSEG = cfg.get("microbs", 4), cfg.get("nacc", 8), 4
 LR = cfg.get("lr", 3e-4)
 OUT = cfg.get("outdir", f"{BASE}/checkpoints/t3")
@@ -60,33 +61,61 @@ class T3Linear(nn.Module):
         w_used = w + mx.stop_gradient(w_q - w)                  # STE
         return x @ w_used
 
+class RoPE:
+    """Вращения на головах: q/k [B,T,H,D]. В первой версии каркаса
+    позиционного кодирования НЕ БЫЛО — исправлено с принятием геометрии 22.11."""
+    def __init__(self, dim, base=10000.0):
+        self.dim, self.base = dim, base
+    def __call__(self, x):
+        B, T, H, D = x.shape
+        half = D // 2
+        inv = (1.0 / self.base) ** (mx.arange(half) / half)
+        ang = mx.arange(T)[:, None] * inv[None, :]          # [T, half]
+        cos = mx.cos(ang)[None, :, None, :]
+        sin = mx.sin(ang)[None, :, None, :]
+        x1, x2 = x[..., :half], x[..., half:]
+        return mx.concatenate([x1 * cos - x2 * sin,
+                               x1 * sin + x2 * cos], axis=-1)
+
 class Block(nn.Module):
-    def __init__(self, dim, heads):
+    """Геометрия утверждена 22.11 (средняя): GQA (heads/kv_heads), SwiGLU, RoPE."""
+    def __init__(self, dim, heads, kv_heads, d_ff, rope):
         super().__init__()
+        self.heads, self.kv_heads = heads, kv_heads
+        self.head_dim = dim // heads
+        self.rope = rope
         self.ln1 = nn.RMSNorm(dim)
-        self.qkv = T3Linear(dim, 3 * dim)
+        self.qkv = T3Linear(dim, (heads + 2 * kv_heads) * self.head_dim)
         self.proj = T3Linear(dim, dim)
         self.ln2 = nn.RMSNorm(dim)
-        self.up = T3Linear(dim, 4 * dim)
-        self.down = T3Linear(4 * dim, dim)
-        self.heads = heads
+        self.gate = T3Linear(dim, d_ff)
+        self.up = T3Linear(dim, d_ff)
+        self.down = T3Linear(d_ff, dim)
     def __call__(self, x):
         h = self.ln1(x)
-        qkv = self.qkv(h).reshape(*x.shape[:2], 3, self.heads, -1)
-        q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
+        qkv = self.qkv(h).reshape(*x.shape[:2], -1, self.head_dim)
+        q = qkv[:, :, : self.heads]
+        k = qkv[:, :, self.heads: self.heads + self.kv_heads]
+        v = qkv[:, :, self.heads + self.kv_heads:]
+        q, k = self.rope(q), self.rope(k)
+        k = mx.repeat(k, self.heads // self.kv_heads, axis=2)
+        v = mx.repeat(v, self.heads // self.kv_heads, axis=2)
         att = mx.fast.scaled_dot_product_attention(q.transpose(0, 2, 1, 3),
                                                    k.transpose(0, 2, 1, 3),
                                                    v.transpose(0, 2, 1, 3),
-                                                   scale=q.shape[-1] ** -0.5)
+                                                   scale=self.head_dim ** -0.5)
         att = att.transpose(0, 2, 1, 3).reshape(*x.shape[:2], -1)
         x = x + self.proj(att)
-        return x + self.down(self.up(self.ln2(x)))
+        h2 = self.ln2(x)
+        return x + self.down(nn.silu(self.gate(h2)) * self.up(h2))
 
 class T3(nn.Module):
-    def __init__(self, vocab, dim, layers, heads):
+    def __init__(self, vocab, dim, layers, heads, kv_heads, d_ff):
         super().__init__()
         self.embed = nn.Embedding(vocab, dim)
-        self.blocks = [Block(dim, heads) for _ in range(layers)]
+        rope = RoPE(dim // heads)
+        self.blocks = [Block(dim, heads, kv_heads, d_ff, rope)
+                       for _ in range(layers)]
         self.lnf = nn.RMSNorm(dim)
         self.head_w = self.embed.weight            # tied
     def __call__(self, ids):
@@ -95,7 +124,7 @@ class T3(nn.Module):
             h = b(h)
         return self.lnf(h)
 
-model = T3(V, DIM, NLAYERS, NHEADS)
+model = T3(V, DIM, NLAYERS, NHEADS, KVH, DFF)
 mx.eval(model.parameters())
 print(f"параметров: {sum(int(a.size) for _, a in mxu.tree_flatten(model.parameters()))/1e9:.2f}B",
       flush=True)
