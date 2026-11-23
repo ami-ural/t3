@@ -112,7 +112,7 @@ class Proxy(nn.Module):
 
 model = Proxy(); mx.eval(model.parameters())
 if a.init:
-    model.load_weights([(k.replace("|","."), v) for k, v in mx.load(a.init).items()])
+    model.load_weights([(k[2:].replace("|","."), v) for k, v in mx.load(a.init).items()])
     mx.eval(model.parameters())
     print("скорер загружен из", a.init, flush=True)
 if a.mode == "score":
