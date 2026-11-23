@@ -30,8 +30,12 @@ p.add_argument("--lisa-freeze", type=float, default=0.0,
                help="LISA: доля слоёв с пропуском dW на шаге (ротация; 0=выкл; compile игнорируется)")
 p.add_argument("--muon", action="store_true", help="Muon на 2D-латентах блоков (embed/head/norms — AdamW)")
 p.add_argument("--muon-lr", type=float, default=0.02, help="LR Muon (спектральный шаг)")
+p.add_argument("--softq", action="store_true", help="CAT-Q-проекция: обучаемый per-channel порог + мягкая тернаризация (без STE)")
+p.add_argument("--softq-beta", type=float, default=4.0, help="крутизна мягкой тернаризации (tanh)")
 a = p.parse_args()
 cfg = json.load(open(a.config))
+SOFTQ_BETA = a.softq_beta
+TANH_BETA = math.tanh(a.softq_beta)
 V, CTX, DIM, NLAYERS, NHEADS = (cfg[k] for k in
     ("vocab", "ctx", "dim", "layers", "heads"))
 KVH, DFF = cfg.get("kv_heads", NHEADS), cfg.get("d_ff", 4 * DIM)
@@ -63,18 +67,27 @@ def _qlambda():
     return min(1.0, (QANNEAL["step"] + 1) / max(1, k))
 
 class T3Linear(nn.Module):
-    def __init__(self, d_in, d_out):
+    def __init__(self, d_in, d_out, softq=False):
         super().__init__()
         s = math.sqrt(2.0 / d_in)
         self.latent = mx.random.normal((d_in, d_out)) * s
+        self.softq = softq
+        if softq:
+            # обучаемый per-output-channel масштаб, инициализирован как mean|w|
+            self.qscale = mx.mean(mx.abs(self.latent), axis=0, keepdims=True)
     def __call__(self, x):
         w = self.latent.astype(mx.float16)
-        alpha = mx.mean(mx.abs(w), axis=0, keepdims=True)      # per-output-channel
-        w_q = alpha * mx.clip(mx.round(w / alpha), -1, 1)
-        lam = _qlambda()
-        if lam < 1.0:
-            w_q = (1.0 - lam) * w + lam * w_q                  # annealing
-        w_used = w + mx.stop_gradient(w_q - w)                  # STE
+        if self.softq:
+            a = self.qscale.astype(mx.float16)                 # learnable (CAT-Q)
+            w_q = a * (mx.tanh(SOFTQ_BETA * w / a) / TANH_BETA)
+            w_used = w_q                                       # гладкий градиент, без STE
+        else:
+            alpha = mx.mean(mx.abs(w), axis=0, keepdims=True)  # per-output-channel
+            w_q = alpha * mx.clip(mx.round(w / alpha), -1, 1)
+            lam = _qlambda()
+            if lam < 1.0:
+                w_q = (1.0 - lam) * w + lam * w_q              # annealing
+            w_used = w + mx.stop_gradient(w_q - w)              # STE
         return x @ w_used
 
 class StuckMeter:
@@ -113,18 +126,18 @@ class RoPE:
 
 class Block(nn.Module):
     """Геометрия утверждена 22.11 (средняя): GQA (heads/kv_heads), SwiGLU, RoPE."""
-    def __init__(self, dim, heads, kv_heads, d_ff, rope):
+    def __init__(self, dim, heads, kv_heads, d_ff, rope, softq=False):
         super().__init__()
         self.heads, self.kv_heads = heads, kv_heads
         self.head_dim = dim // heads
         self.rope = rope
         self.ln1 = nn.RMSNorm(dim)
-        self.qkv = T3Linear(dim, (heads + 2 * kv_heads) * self.head_dim)
-        self.proj = T3Linear(dim, dim)
+        self.qkv = T3Linear(dim, (heads + 2 * kv_heads) * self.head_dim, softq)
+        self.proj = T3Linear(dim, dim, softq)
         self.ln2 = nn.RMSNorm(dim)
-        self.gate = T3Linear(dim, d_ff)
-        self.up = T3Linear(dim, d_ff)
-        self.down = T3Linear(d_ff, dim)
+        self.gate = T3Linear(dim, d_ff, softq)
+        self.up = T3Linear(dim, d_ff, softq)
+        self.down = T3Linear(d_ff, dim, softq)
     def __call__(self, x):
         h = self.ln1(x)
         qkv = self.qkv(h).reshape(*x.shape[:2], -1, self.head_dim)
@@ -144,11 +157,11 @@ class Block(nn.Module):
         return x + self.down(nn.silu(self.gate(h2)) * self.up(h2))
 
 class T3(nn.Module):
-    def __init__(self, vocab, dim, layers, heads, kv_heads, d_ff):
+    def __init__(self, vocab, dim, layers, heads, kv_heads, d_ff, softq=False):
         super().__init__()
         self.embed = nn.Embedding(vocab, dim)
         rope = RoPE(dim // heads)
-        self.blocks = [Block(dim, heads, kv_heads, d_ff, rope)
+        self.blocks = [Block(dim, heads, kv_heads, d_ff, rope, softq)
                        for _ in range(layers)]
         self.lnf = nn.RMSNorm(dim)
         self.head_w = self.embed.weight            # tied
@@ -158,7 +171,7 @@ class T3(nn.Module):
             h = b(h)
         return self.lnf(h)
 
-model = T3(V, DIM, NLAYERS, NHEADS, KVH, DFF)
+model = T3(V, DIM, NLAYERS, NHEADS, KVH, DFF, softq=a.softq)
 mx.eval(model.parameters())
 _ck = int(cfg.get("ckpt_every_layer", 1))
 if _ck == 1:
