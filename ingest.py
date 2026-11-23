@@ -9,7 +9,7 @@ p.add_argument("--out", required=True)
 p.add_argument("--min-chars", type=int, default=500)
 p.add_argument("--max-chars", type=int, default=200000)
 a = p.parse_args()
-BOILER = re.compile(r"(cookie|javascript|подпишитесь|редакция|©|все права|user agreement)", re.I))
+BOILER = re.compile(r"(cookie|javascript|подпишитесь|редакция|©|все права|user agreement)", re.I)
 def norm(s): return re.sub(r"\W+", " ", s.lower())[:256]
 def ok(t):
     n = len(t)
