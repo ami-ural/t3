@@ -77,12 +77,12 @@ class Data:
         return mx.array(out)
 data = Data(); lg = model.head_w
 done = 0; target = float(sys.argv[1]) if len(sys.argv) > 1 else 3.5e9
-out = open("data/shards/scores.bf16", "wb"); t0 = time.time()
+out = open("data/shards/scores.f16", "wb"); t0 = time.time()
 while done < target:
     ids = data.batch(2, CTX)
     h = model(ids)
     logits = (h[:, :-1, :] @ mx.transpose(lg)).astype(mx.float32)
-    ce = (mx.logsumexp(logits, -1) - mx.take_along_axis(logits, ids[:, 1:][:, :, None], 2).squeeze(2)).astype(mx.bfloat16)
+    ce = (mx.logsumexp(logits, -1) - mx.take_along_axis(logits, ids[:, 1:][:, :, None], 2).squeeze(2)).astype(mx.float16)
     out.write(np.asarray(ce).tobytes()); done += ce.size
     if int(done) % 100000000 < 8192:
         print(f"  {done/1e9:.2f} млрд, {(time.time()-t0)/60:.0f} мин", flush=True)
