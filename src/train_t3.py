@@ -95,8 +95,11 @@ class StuckMeter:
     0.5 = порог тернаризации; ~0.95+ или ~0.05- = 'залипшие' (Moonlight-предупреждение).
     Снимается раз в 50 шагов, событие stuck в events.jsonl."""
     def __init__(self, model):
-        self.mods = [m for b in model.blocks
-                     for m in (b.qkv, b.proj, b.gate, b.up, b.down)]
+        self.mods = []
+        for b in model.blocks:
+            inner = getattr(b, "b", b)      # CK-обёртка (cksel>1) или сам Block
+            self.mods += [inner.qkv, inner.proj, inner.gate,
+                          inner.up, inner.down]
     def read(self):
         import numpy as np
         tot = stuck = 0
