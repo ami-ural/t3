@@ -16,6 +16,11 @@ p.add_argument("--steps", type=int, default=300)
 p.add_argument("--fold-r", type=int, default=256)
 p.add_argument("--fold-frac", type=float, default=0.5)
 p.add_argument("--outdir", required=True)
+p.add_argument("--save-to", default=None)
+p.add_argument("--mode", default="train", choices=["train","score"])
+p.add_argument("--init", default=None)
+p.add_argument("--score-out", default=None)
+p.add_argument("--score-tokens", type=float, default=3.5e9)
 p.add_argument("--microbs", type=int, default=2)
 p.add_argument("--nacc", type=int, default=8)          # 2*8*4096 = 65536 ток/шаг
 p.add_argument("--muon-lr", type=float, default=0.02)
@@ -106,6 +111,22 @@ class Proxy(nn.Module):
         return self.lnf(h)
 
 model = Proxy(); mx.eval(model.parameters())
+if a.init:
+    model.load_weights([(k.replace("|","."), v) for k, v in mx.load(a.init).items()])
+    mx.eval(model.parameters())
+    print("скорер загружен из", a.init, flush=True)
+if a.mode == "score":
+    import numpy as np
+    lg = model.head_w
+    done = 0; out = open(a.score_out, "wb")
+    while done < a.score_tokens:
+        ids = data.batch(2, CTX)
+        h = model(ids)
+        logits = (h[:, :-1, :] @ mx.transpose(lg)).astype(mx.float32)
+        ce = (mx.logsumexp(logits, -1) - mx.take_along_axis(logits, ids[:, 1:][:, :, None], 2).squeeze(2)).astype(mx.bfloat16)
+        out.write(np.asarray(ce).tobytes()); done += ce.size
+        if done % (5e7) < 8192: print(f"  scored {done/1e9:.2f} млрд", flush=True)
+    out.close(); log({"event": "score_done", "tokens": done}); sys.exit(0)
 print(f"прокси: {sum(int(x.size) for _, x in mxu.tree_flatten(model.parameters())) / 1e6:.0f}M | arm={a.arm} fold_r={a.fold_r if FOLD else '-'} unfold@{FOLD_UNTIL}", flush=True)
 
 class Data:
@@ -206,4 +227,7 @@ while state["step"] < a.steps:
         print(f"  step {state['step']}: loss {sum(ls)/len(ls):.3f}, {dt:.1f}с, {(time.time()-t0)/60:.0f} мин всего", flush=True)
     if STOP["asked"]:
         log({"event": "stopped"}); sys.exit(0)
+if a.save_to:
+    mx.savez(a.save_to, **{("w|"+k.replace(".","|")): v for k, v in dict(mxu.tree_flatten(model.parameters())).items()})
+    print("веса сохранены:", a.save_to, flush=True)
 log({"event": "done", "hours": round((time.time() - t0) / 3600, 2)})
