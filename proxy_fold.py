@@ -117,6 +117,7 @@ if a.init:
     print("скорер загружен из", a.init, flush=True)
 if a.mode == "score":
     import numpy as np
+    data = Data()
     lg = model.head_w
     done = 0; out = open(a.score_out, "wb")
     while done < a.score_tokens:
