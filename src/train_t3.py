@@ -30,6 +30,8 @@ p.add_argument("--lisa-freeze", type=float, default=0.0,
                help="LISA: доля слоёв с пропуском dW на шаге (ротация; 0=выкл; compile игнорируется)")
 p.add_argument("--muon", action="store_true", help="Muon на 2D-латентах блоков (embed/head/norms — AdamW)")
 p.add_argument("--muon-lr", type=float, default=0.02, help="LR Muon (спектральный шаг)")
+p.add_argument("--cautious", action="store_true", help="Cautious Muon: маска O*1[O*G>0] (согласие со знаком текущего градиента)")
+p.add_argument("--spectral-alpha", type=float, default=0.0, help="дробная степень спектра Muon (0=чистый Muon; 0.25=спектрально-демпфированный)")
 p.add_argument("--softq", action="store_true", help="CAT-Q-проекция: обучаемый per-channel порог + мягкая тернаризация (без STE)")
 p.add_argument("--softq-beta", type=float, default=4.0, help="крутизна мягкой тернаризации (tanh)")
 a = p.parse_args()
@@ -242,6 +244,10 @@ class Muon:
         m = g.astype(mx.float32) if m is None else self.mom * m + g
         self.buf[key] = m
         o = self._ns5(m)
+        if CAUTIOUS:
+            mask = (o.astype(mx.float32) * g) > 0
+            frac = mask.sum() / mask.size
+            o = o * mask / (float(frac) + 1e-8)      # renorm по доле выживших
         scale = max(1.0, p.shape[0] / p.shape[1]) ** 0.5
         upd = (scale * o).astype(p.dtype)
         return p * (1 - self.lr * self.wd) - self.lr * upd
@@ -249,6 +255,7 @@ class Muon:
 opt = optim.AdamW(learning_rate=LR, betas=(0.9, 0.95),
                   weight_decay=0.1) if cfg.get("optimizer", "adamw") == "adamw" \
       else (_ for _ in ()).throw(RuntimeError("Muon: точка подключения v2.3"))
+CAUTIOUS = a.cautious
 MUON = Muon(lr=a.muon_lr) if a.muon else None
 # NOTE: нормы/α-скейлы/эмбеддинг — без weight decay (исключения, реестр п.20)
 
