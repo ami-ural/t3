@@ -28,6 +28,8 @@ p.add_argument("--ckpt-every", type=int, default=50)
 p.add_argument("--compile", action="store_true", help="mx.compile loss (update-паттерн, как Т-мини)")
 p.add_argument("--lisa-freeze", type=float, default=0.0,
                help="LISA: доля слоёв с пропуском dW на шаге (ротация; 0=выкл; compile игнорируется)")
+p.add_argument("--muon", action="store_true", help="Muon на 2D-латентах блоков (embed/head/norms — AdamW)")
+p.add_argument("--muon-lr", type=float, default=0.02, help="LR Muon (спектральный шаг)")
 a = p.parse_args()
 cfg = json.load(open(a.config))
 V, CTX, DIM, NLAYERS, NHEADS = (cfg[k] for k in
@@ -178,12 +180,54 @@ if a.compile:
     lag = mx.value_and_grad(mx.compile(_loss_c))
 else:
     lag = mx.value_and_grad(loss_fn_seg)
+
+class Muon:
+    """Muon (Keller Jordan): momentum + Ньютон-Шульц (5, bf16), спектральный шаг.
+    Только 2D-матрицы тела; embed/tied-head/norms остаются на AdamW."""
+    def __init__(self, lr=0.02, momentum=0.95, wd=0.1):
+        self.lr, self.mom, self.wd = lr, momentum, wd
+        self.buf = {}
+    @staticmethod
+    def _ns5(G, steps=5):
+        a, b, c = 3.4445, -4.7750, 2.0315
+        X = G.astype(mx.bfloat16)
+        tr = False
+        if X.shape[0] > X.shape[1]:
+            X = mx.transpose(X); tr = True
+        n = mx.sqrt(mx.sum(X * X)) + 1e-7
+        X = X / n
+        for _ in range(steps):
+            A = X @ mx.transpose(X)
+            B = b * A + c * (A @ A)
+            X = a * X + B @ X
+        return mx.transpose(X) if tr else X
+    def step(self, key, p, g):
+        m = self.buf.get(key)
+        m = g.astype(mx.float32) if m is None else self.mom * m + g
+        self.buf[key] = m
+        o = self._ns5(m)
+        scale = max(1.0, p.shape[0] / p.shape[1]) ** 0.5
+        upd = (scale * o).astype(p.dtype)
+        return p * (1 - self.lr * self.wd) - self.lr * upd
+
 opt = optim.AdamW(learning_rate=LR, betas=(0.9, 0.95),
                   weight_decay=0.1) if cfg.get("optimizer", "adamw") == "adamw" \
       else (_ for _ in ()).throw(RuntimeError("Muon: точка подключения v2.3"))
+MUON = Muon(lr=a.muon_lr) if a.muon else None
 # NOTE: нормы/α-скейлы/эмбеддинг — без weight decay (исключения, реестр п.20)
 
 # ---- данные: uint32-шарды -> пакинг последовательностей ----
+def _set_param(root, dotted, value):
+    parts = dotted.split(".")
+    mod = root
+    for p_ in parts[:-1]:
+        mod = mod[int(p_)] if p_.isdigit() else getattr(mod, p_)
+    last = parts[-1]
+    if last.isdigit():
+        mod[int(last)] = value
+    else:
+        setattr(mod, last, value)
+
 class ShardsData:
     def __init__(self, seed):
         self.rng = random.Random(seed)
@@ -324,7 +368,21 @@ while TOTAL is None or state["step"] < TOTAL:
         mx.clear_cache()
     acc = mxu.tree_map(lambda g: g / NACC, acc)
     to = time.time()
-    if LISA > 0:
+    if MUON is not None:
+        pflat = mxu.tree_flatten(model.parameters())
+        gflat = mxu.tree_flatten(acc)
+        adam_parts, muon_jobs = [], []
+        for (pp, p), (_, g) in zip(pflat, gflat):
+            ps = pp if isinstance(pp, str) else ".".join(map(str, pp))
+            if ps.startswith("blocks.") and ps.endswith("latent"):
+                muon_jobs.append((ps, p, g))
+            else:
+                adam_parts.append((pp, g))
+        opt.update(model, mxu.tree_unflatten(adam_parts))
+        for ps, p, g in muon_jobs:
+            _set_param(model, ps, MUON.step(ps, p, g))
+        mx.eval(model.parameters())
+    elif LISA > 0:
         model.update(opt.apply_gradients(acc, active))   # обновляются только активные пути
     else:
         opt.update(model, acc)
