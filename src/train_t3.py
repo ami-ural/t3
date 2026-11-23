@@ -77,6 +77,24 @@ class T3Linear(nn.Module):
         w_used = w + mx.stop_gradient(w_q - w)                  # STE
         return x @ w_used
 
+class StuckMeter:
+    """Доля латентов вне зоны переключения: |w|/alpha не в (0.05..0.95).
+    0.5 = порог тернаризации; ~0.95+ или ~0.05- = 'залипшие' (Moonlight-предупреждение).
+    Снимается раз в 50 шагов, событие stuck в events.jsonl."""
+    def __init__(self, model):
+        self.mods = [m for b in model.blocks
+                     for m in (b.qkv, b.proj, b.gate, b.up, b.down)]
+    def read(self):
+        import numpy as np
+        tot = stuck = 0
+        for m in self.mods:
+            w = np.abs(np.asarray(m.latent))
+            a = w.mean(axis=0, keepdims=True) + 1e-12
+            r = w / a
+            tot += r.size
+            stuck += int(((r > 0.95) | (r < 0.05)).sum())
+        return round(stuck / max(1, tot), 4)
+
 class RoPE:
     """Вращения на головах: q/k [B,T,H,D]. В первой версии каркаса
     позиционного кодирования НЕ БЫЛО — исправлено с принятием геометрии 22.11."""
@@ -158,6 +176,8 @@ for _, _pa in mxu.tree_flatten(model.parameters()):
     if id(_pa) not in _seen:                # tied head не считать дважды
         _seen.add(id(_pa)); _psum += int(_pa.size)
 print(f"параметров: {_psum/1e9:.2f}B", flush=True)
+
+STUCK = StuckMeter(model)
 
 def loss_fn_seg(m, ids):
     h = m(ids)
@@ -398,6 +418,8 @@ while TOTAL is None or state["step"] < TOTAL:
     if PROF:
         log({"event": "prof", "step": state["step"], "data": round(t_data, 1),
              "lag": round(t_lag, 1), "opt": round(t_opt, 1)})
+    if state["step"] % 50 == 0:
+        log({"event": "stuck", "step": state["step"], "frac": STUCK.read()})
     if state["step"] % 20 == 0:
         print(f"  step {state['step']}: loss {sum(ls)/len(ls):.3f}, "
               f"{dt:.1f}с", flush=True)
