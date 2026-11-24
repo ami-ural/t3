@@ -61,6 +61,7 @@ def sha256_file(path):
 
 # ---- нативно-тернарный слой (латент FP16, STE; опция annealing λ: 0→1) ----
 QANNEAL = {"frac": None, "total": 0, "step": 0}
+LOOP = {"passes": 1, "z0": 8, "z1": 30}   # инференс-циклинг: прогон адаптирует веса под него
 
 def _qlambda():
     if not QANNEAL["frac"]:
@@ -172,8 +173,12 @@ class T3(nn.Module):
         self.head_w = self.embed.weight            # tied
     def __call__(self, ids):
         h = self.embed(ids)
-        for b in self.blocks:
+        ps, z0, z1 = LOOP["passes"], LOOP["z0"], LOOP["z1"]
+        for i, b in enumerate(self.blocks):
             h = b(h)
+            if ps > 1 and z0 <= i < z1:
+                for _ in range(ps - 1):
+                    h = b(h)
         return self.lnf(h)
 
 model = T3(V, DIM, NLAYERS, NHEADS, KVH, DFF, softq=a.softq)
@@ -344,6 +349,9 @@ WU = max(1, int(0.01 * (TOTAL or 10000)))
 QANNEAL["frac"] = cfg.get("quant_anneal_frac")
 QANNEAL["total"] = TOTAL or 10000
 CTX_SCHED = cfg.get("ctx_schedule")   # куррикулум длин: [[frac, ctx], ...] по возрастанию
+LOOP_PASS_CFG = int(cfg.get("loop_passes", 1))       # число проходов средних слоёв на адаптации
+LOOP_ZONE = cfg.get("loop_zone", [8, 30])            # зона циклинга (слои)
+LOOP_FRAC = cfg.get("loop_frac", 0.96)               # старт адаптации (доля шагов; WSD-decay окно)
 LISA = a.lisa_freeze
 if LISA > 0:
     opt.init(model.parameters())      # полное состояние: ротация не рождает новые ключи
@@ -371,6 +379,12 @@ while TOTAL is None or state["step"] < TOTAL:
                                   max(1, (TOTAL or 10000) - WU))))
     opt.learning_rate = lr_now
     QANNEAL["step"] = state["step"]
+    if state["step"] == int(LOOP_FRAC * (QANNEAL["total"] or 10**9)) and LOOP["passes"] == 1 \
+            and LOOP_PASS_CFG > 1:
+        LOOP["passes"], LOOP["z0"], LOOP["z1"] = LOOP_PASS_CFG, LOOP_ZONE[0], LOOP_ZONE[1]
+        log({"event": "loop_switch", "step": state["step"], "passes": LOOP["passes"],
+             "zone": LOOP_ZONE})
+        print(f"loop-адаптация: средние слои x{LOOP['passes']} с шага {state['step']}", flush=True)
     ctx_now = CTX
     if CTX_SCHED:
         fr = state["step"] / max(1, QANNEAL["total"])
