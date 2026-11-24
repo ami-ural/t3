@@ -343,12 +343,14 @@ PROF = bool(os.environ.get("T3_PROF"))   # микроскоп шага: собы
 WU = max(1, int(0.01 * (TOTAL or 10000)))
 QANNEAL["frac"] = cfg.get("quant_anneal_frac")
 QANNEAL["total"] = TOTAL or 10000
+CTX_SCHED = cfg.get("ctx_schedule")   # куррикулум длин: [[frac, ctx], ...] по возрастанию
 LISA = a.lisa_freeze
 if LISA > 0:
     opt.init(model.parameters())      # полное состояние: ротация не рождает новые ключи
     FR_ZONE = [i for i in range(4, NLAYERS - 4)]
     print(f"LISA: dW-пропуск ~{LISA:.0%} слоёв зоны {FR_ZONE[0]}..{FR_ZONE[-1]}, ротация по шагам",
           flush=True)
+ctx_prev = [CTX]
 t_run = time.time()
 while TOTAL is None or state["step"] < TOTAL:
     sched = cfg.get("schedule", "cosine")
@@ -369,6 +371,14 @@ while TOTAL is None or state["step"] < TOTAL:
                                   max(1, (TOTAL or 10000) - WU))))
     opt.learning_rate = lr_now
     QANNEAL["step"] = state["step"]
+    ctx_now = CTX
+    if CTX_SCHED:
+        fr = state["step"] / max(1, QANNEAL["total"])
+        for f, c in CTX_SCHED:
+            if fr < f: ctx_now = c; break
+        if ctx_now != ctx_prev[0]:
+            ctx_prev[0] = ctx_now
+            log({"event": "ctx_switch", "step": state["step"], "ctx": ctx_now})
     t0 = time.time()
     acc, ls = None, []
     t_data = t_lag = 0.0
@@ -397,7 +407,7 @@ while TOTAL is None or state["step"] < TOTAL:
     else:
         lag_s, active = lag, None
     for _ in range(NACC):
-        td = time.time(); ids = data.batch(MICROBS, CTX); t_data += time.time() - td
+        td = time.time(); ids = data.batch(MICROBS, ctx_now); t_data += time.time() - td
         tl = time.time()
         if LISA > 0:
             loss, grads = lag_s(active, ids)
@@ -434,7 +444,7 @@ while TOTAL is None or state["step"] < TOTAL:
     del acc
     mx.clear_cache()
     state["step"] += 1
-    state["tok"] += CTX * MICROBS * NACC
+    state["tok"] += ctx_now * MICROBS * NACC
     dt = time.time() - t0
     log({"event": "step", "step": state["step"], "loss": round(sum(ls)/len(ls), 3),
          "lr": lr_now, "sec": round(dt, 1)})
