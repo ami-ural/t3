@@ -59,7 +59,14 @@ class Data:
     def __init__(self, seed=4242):
         import random
         self.rng = random.Random(seed)
-        self.shards = sorted(f"data/shards/{f}" for f in os.listdir("data/shards") if f.endswith(".u32"))
+        all_sh = sorted(f"data/shards/{f}" for f in os.listdir("data/shards") if f.endswith(".u32"))
+        half = os.environ.get("HALF", "none")
+        if half == "even":
+            self.shards = [s for i, s in enumerate(all_sh) if i % 2 == 0]
+        elif half == "odd":
+            self.shards = [s for i, s in enumerate(all_sh) if i % 2 == 1]
+        else:
+            self.shards = all_sh
         self.cur, self.pos = None, 0
     def batch(self, n, ctx):
         out = np.empty((n, ctx), dtype=np.int32)

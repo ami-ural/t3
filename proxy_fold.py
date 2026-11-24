@@ -24,6 +24,7 @@ p.add_argument("--score-tokens", type=float, default=3.5e9)
 p.add_argument("--microbs", type=int, default=2)
 p.add_argument("--nacc", type=int, default=8)          # 2*8*4096 = 65536 ток/шаг
 p.add_argument("--muon-lr", type=float, default=0.02)
+p.add_argument("--half", choices=["none","even","odd"], default="none", help="сплит шард: even=обучение, odd=скоринг")
 p.add_argument("--adam-lr", type=float, default=3e-4)
 a = p.parse_args()
 
@@ -133,7 +134,13 @@ print(f"прокси: {sum(int(x.size) for _, x in mxu.tree_flatten(model.parame
 class Data:
     def __init__(self, seed=20261116):
         self.rng = random.Random(seed)
-        self.shards = sorted(f"{BASE}/data/shards/{f}" for f in os.listdir(f"{BASE}/data/shards") if f.endswith(".u32"))
+        all_sh = sorted(f"{BASE}/data/shards/{f}" for f in os.listdir(f"{BASE}/data/shards") if f.endswith(".u32"))
+        if HALF == "even":
+            self.shards = [s for i, s in enumerate(all_sh) if i % 2 == 0]
+        elif HALF == "odd":
+            self.shards = [s for i, s in enumerate(all_sh) if i % 2 == 1]
+        else:
+            self.shards = all_sh
         self.cur, self.pos = None, 0
     def batch(self, n, ctx):
         out = np.empty((n, ctx), dtype=np.int32)
@@ -178,6 +185,7 @@ class Muon:
 
 opt = optim.AdamW(learning_rate=a.adam_lr, betas=(0.9, 0.95), weight_decay=0.0)
 MU = Muon(a.muon_lr)
+HALF = a.half
 lag = mx.value_and_grad(loss_fn)
 data = Data()
 STOP = {"asked": False}
