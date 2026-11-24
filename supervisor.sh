@@ -1,16 +1,27 @@
 #!/bin/bash
-# Супервизор Т-3: если тренер умер и нет флага паузы и память свободна -> авто-ресюм.
+# Супервизор Т-3 v2: рестарт только после ПОЛНОЙ выгрузки памяти; выключатели PAUSE/STOP_SUP.
 cd /Users/roman/проекты/t3
 PY=/Users/roman/Резонанс/.venv312/bin/python
 fails=0
 while true; do
   sleep 120
+  [ -f STOP_SUP ] && { echo "$(date '+%F %T') STOP_SUP — супервизор снят с поста" >> logs/supervisor.log; exit 0; }
   [ -f PAUSE ] && continue
   pgrep -f "train_t3.py" >/dev/null && { fails=0; continue; }
+  # тренер мёртв: ждём полной выгрузки памяти умершего (зомби-пул, компрессор)
+  sleep 150
+  ok=0
+  for chk in 1 2; do
+    F=$(memory_pressure | grep -o 'free percentage: [0-9]*' | grep -o '[0-9]*'); F=${F:-0}
+    [ "$F" -ge 55 ] && ok=$((ok+1))
+    sleep 45
+  done
+  if [ "$ok" -lt 2 ]; then
+    echo "$(date '+%F %T') память не освободилась (free-проверки=$ok) — жду цикл" >> logs/supervisor.log
+    continue
+  fi
   fails=$((fails+1))
-  [ "$fails" -gt 6 ] && { echo "$(date '+%F %T') 6 попыток — сдаюсь, нужен человек" >> logs/supervisor.log; exit 1; }
-  F=$(memory_pressure | grep -o 'free percentage: [0-9]*' | grep -o '[0-9]*'); F=${F:-50}
-  [ "$F" -lt 45 ] && { echo "$(date '+%F %T') free=$F% — жду освобождения" >> logs/supervisor.log; continue; }
-  echo "$(date '+%F %T') рестарт #$fails (free=$F%)" >> logs/supervisor.log
+  [ "$fails" -gt 5 ] && { echo "$(date '+%F %T') 5 неудач — сдаюсь, нужен человек" >> logs/supervisor.log; exit 1; }
+  echo "$(date '+%F %T') рестарт #$fails (free=${F}%)" >> logs/supervisor.log
   nohup caffeinate -dims $PY src/train_t3.py --config manifest/t3_prod.json --steps 22888 --muon --muon-lr 0.02 --resume --ckpt-every 25 >> logs/t3_prod2.log 2>&1 < /dev/null & disown
 done
