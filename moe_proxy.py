@@ -17,11 +17,14 @@ p.add_argument("--microbs", type=int, default=2)
 p.add_argument("--nacc", type=int, default=8)
 p.add_argument("--muon-lr", type=float, default=0.02)
 p.add_argument("--aux", type=float, default=0.01)
+p.add_argument("--ctx", type=int, default=4096)
 a = p.parse_args()
 
-DIM, LAYERS, HEADS, KVH, DFF, V, CTX = 1024, 12, 8, 2, 2816, 120000, 4096
+DIM, LAYERS, HEADS, KVH, DFF, V = 1024, 12, 8, 2, 2816, 120000
+CTX = a.ctx
 E, TOPK, DFE = 8, 2, 352
 os.makedirs(a.outdir, exist_ok=True)
+COLLECT = {"on": False}
 EV = open(f"{a.outdir}/events.jsonl", "a", buffering=1)
 def log(e):
     e = dict(e); e["wall"] = time.strftime("%F %T")
@@ -39,27 +42,46 @@ class Lin(nn.Module):
         return x @ (w + mx.stop_gradient(wq - w))
 
 class MoEFFN(nn.Module):
+    """E экспертов одним батчем: wg/wu/wd (E, in, out) 3D-латенты, тернар-проекция
+    per-expert, роутер top-2. Эксперты на AdamW (Muon только на 2D в прокси)."""
     def __init__(self):
         super().__init__()
-        self.experts = [[Lin(DIM, DFE), Lin(DIM, DFE), Lin(DFE, DIM)] for _ in range(E)]
+        s = math.sqrt(2.0 / DIM)
+        self.wg = mx.random.normal((E, DIM, DFE)) * s
+        self.wu = mx.random.normal((E, DIM, DFE)) * s
+        self.wd = mx.random.normal((E, DFE, DIM)) * s
         self.router = nn.Linear(DIM, E, bias=False)
-        self._ar = mx.arange(E)
+    @staticmethod
+    def _tq(w):
+        wt = w.astype(mx.float16)
+        al = mx.mean(mx.abs(wt), axis=1, keepdims=True)          # (E,1,out)
+        wq = al * mx.clip(mx.round(wt / al), -1, 1)
+        return wt + mx.stop_gradient(wq - wt)
     def __call__(self, x):
         g = mx.softmax(self.router(x).astype(mx.float32), axis=-1)          # (B,T,E)
-        gv, gi = mx.topk(g, TOPK, axis=-1)                                  # (B,T,2)
-        mask = (gi[..., 0:1] == self._ar) | (gi[..., 1:2] == self._ar)      # (B,T,E)
+        gi = mx.argsort(g, axis=-1)[..., E - TOPK:]                         # (B,T,2)
+        ar = mx.arange(E)
+        mask = (gi[..., 0:1] == ar) | (gi[..., 1:2] == ar)                  # (B,T,E)
         w = mx.where(mask, g, 0.0)
         w = w / (w.sum(axis=-1, keepdims=True) + 1e-9)
-        out = 0.0
-        for k in range(E):
-            gate, up, down = self.experts[k]
-            o = down(nn.silu(gate(x)) * up(x))                              # dense-compute
-            out = out + w[..., k:k + 1] * o
-        # Switch aux-loss (балансировка), добавляется к лоссу снаружи через self.aux
-        f = mask.astype(mx.float32).mean(axis=(0, 1))                       # (E,)
-        P = g.mean(axis=(0, 1))
-        self.aux = (float(E) * (f * P).sum()).astype(mx.float32)
-        self.stats = {"dead": float((f == 0).sum()), "fmax": float(f.max()), "fmin": float(f.min())}
+        wg, wu, wd = self._tq(self.wg), self._tq(self.wu), self._tq(self.wd)
+        B, T, C = x.shape
+        xb = mx.broadcast_to(mx.transpose(x.reshape(B * T, C))[None], (E, C, B * T))  # (E,C,BT)
+        yg = mx.matmul(mx.swapaxes(wg, 1, 2), xb)                             # (E,DFE,BT)
+        yu = mx.matmul(mx.swapaxes(wu, 1, 2), xb)
+        act = nn.silu(yg) * yu
+        oe = mx.matmul(mx.swapaxes(wd, 1, 2), act)                            # (E,C,BT)
+        wm = mx.transpose(w.reshape(B * T, E))[:, None, :]                # (E,1,BT)
+        out = (oe * wm).sum(axis=0)                                           # (C,BT)
+        out = mx.transpose(out).reshape(B, T, C)
+        f = mx.stop_gradient(mask).astype(mx.float32).mean(axis=(0, 1))
+        P = mx.stop_gradient(g).mean(axis=(0, 1))
+        object.__setattr__(self, "aux", (float(E) * (f * P).sum()).astype(mx.float32))  # мимо регистрации параметров
+        if COLLECT["on"]:
+            self.stats = {"dead": float((f == 0).sum()), "fmax": float(f.max()),
+                          "fmin": float(f.min())}
+        else:
+            self.stats = None
         return out
 
 class Block(nn.Module):
@@ -136,6 +158,7 @@ class Data:
 
 def loss_fn(m, ids, aux_coef):
     h = m(ids)
+    if os.environ.get("SUMLOSS"): return h.sum().astype(mx.float32)
     lg = (h[:, :-1, :] @ mx.transpose(m.head_w)).astype(mx.float32)
     tgt = ids[:, 1:]
     ce = (mx.logsumexp(lg, -1) - mx.take_along_axis(lg, tgt[:, :, None], 2).squeeze(2)).mean()
@@ -210,7 +233,10 @@ while state["step"] < a.steps:
     rec = {"event": "step", "step": state["step"], "loss": round(sum(ls) / len(ls), 3),
            "sec": round(time.time() - ts, 1)}
     if a.arm == "moe" and state["step"] % 20 == 0:
+        COLLECT["on"] = True
+        mx.eval(model(data.batch(1, 1024)))
         st = model.blocks[5].moe_ffn.stats
+        COLLECT["on"] = False
         rec["router"] = st
     log(rec)
     if state["step"] % 20 == 0:
