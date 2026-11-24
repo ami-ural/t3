@@ -312,7 +312,10 @@ def save_ckpt(tag):
         arrays["w|" + (path if isinstance(path, str) else "|".join(map(str, path)))] = arr
         return arr
     mxu.tree_map_with_path(collect, model.parameters())
-    mxu.tree_map_with_path(collect, opt.state)
+    def collect_o(path, arr):
+        arrays["o|" + (path if isinstance(path, str) else "|".join(map(str, path)))] = arr
+        return arr
+    mxu.tree_map_with_path(collect_o, opt.state)
     tmp = f"{OUT}/.tmp_{tag}"
     mx.savez(tmp + ".npz", **arrays)
     meta = {"step": state["step"], "tok": state["tok"],
@@ -332,12 +335,22 @@ if a.resume:
             if json.load(open(f"{OUT}/{tag}.sha.json"))["sha256"] == \
                sha256_file(f"{OUT}/{tag}.npz"):
                 arrays = dict(mx.load(f"{OUT}/{tag}.npz").items())
-                model.load_weights([(k[2:].replace("|", "."), v)
-                                    for k, v in arrays.items() if k.startswith("w|")])
+                ppaths = {p if isinstance(p, str) else ".".join(map(str, p))
+                          for p, _ in mxu.tree_flatten(model.parameters())}
+                wlist = [(k[2:].replace("|", "."), v) for k, v in arrays.items()
+                         if k.startswith("w|") and k[2:].replace("|", ".") in ppaths]
+                model.load_weights(wlist)
+                o = {k[2:].replace("|", "."): v for k, v in arrays.items() if k.startswith("o|")}
+                if o:
+                    def _grab(path, arr):
+                        return o[(path if isinstance(path, str) else ".".join(map(str, path)))]
+                    opt.state = mxu.tree_map_with_path(_grab, opt.state)
+                    mx.eval(opt.state)
                 state.update({k: m[k] for k in ("step", "tok")})
                 mx.eval(model.parameters())
-                log({"event": "resume", "tag": tag, "from_step": m["step"]})
-                print(f"резюме {tag}: step {m['step']}", flush=True)
+                log({"event": "resume", "tag": tag, "from_step": m["step"],
+                     "opt": "loaded" if o else "fresh (старый формат чекпоинта)"})
+                print(f"резюме {tag}: step {m['step']} (opt: {'loaded' if o else 'fresh'})", flush=True)
                 break
 
 STOP = {"asked": False}
