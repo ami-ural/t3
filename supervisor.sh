@@ -3,6 +3,7 @@
 cd /Users/roman/проекты/t3
 PY=/Users/roman/Резонанс/.venv312/bin/python
 fails=0
+last=0
 while true; do
   sleep 120
   [ -f STOP_SUP ] && { echo "$(date '+%F %T') STOP_SUP — супервизор снят с поста" >> logs/supervisor.log; exit 0; }
@@ -20,8 +21,11 @@ while true; do
     echo "$(date '+%F %T') память не освободилась (free-проверки=$ok) — жду цикл" >> logs/supervisor.log
     continue
   fi
+  now=$(date +%s)
+  [ $((now - last)) -lt 600 ] && { echo "$(date '+%F %T') <10 мин от попытки — жду" >> logs/supervisor.log; continue; }
+  last=$now
   fails=$((fails+1))
-  [ "$fails" -gt 5 ] && { echo "$(date '+%F %T') 5 неудач — сдаюсь, нужен человек" >> logs/supervisor.log; exit 1; }
+  [ "$fails" -gt 2 ] && { echo "$(date '+%F %T') 2 неудачи — сдаюсь, нужен человек" >> logs/supervisor.log; exit 1; }
   echo "$(date '+%F %T') рестарт #$fails (free=${F}%)" >> logs/supervisor.log
   nohup caffeinate -dims $PY src/train_t3.py --config manifest/t3_prod.json --steps 22888 --muon --muon-lr 0.02 --resume --ckpt-every 25 >> logs/t3_prod2.log 2>&1 < /dev/null & disown
 done
