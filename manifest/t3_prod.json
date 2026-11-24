@@ -15,5 +15,11 @@
  "outdir": "/Users/roman/проекты/t3/checkpoints/t3_prod",
  "ckpt_every_layer": 2,
  "schedule": "wsd",
- "wsd_decay_frac": 0.2
+ "wsd_decay_frac": 0.2,
+ "loop_passes": 3,
+ "loop_zone": [
+  8,
+  30
+ ],
+ "loop_frac": 0.96
 }
