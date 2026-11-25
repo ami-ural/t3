@@ -89,12 +89,12 @@ def main():
         print(f"[{f}] строк {n_in} -> блоков {n_keep} (всего {state['blocks']})", flush=True)
 
     out.close(); seenf.close()
-    if len(state["done"]) == 23:
+    if len(state["done"]) == 20:
         os.replace(OUT_TMP, OUT_FINAL)
         json.dump({**state, "final": OUT_FINAL}, open(STATE, "w"))
         print(f"ВСЕ 23 ФАЙЛА ГОТОВЫ -> {OUT_FINAL}; блоков {state['blocks']}", flush=True)
     else:
-        print(f"прогресс {len(state['done'])}/23; следующий запуск догонит", flush=True)
+        print(f"прогресс {len(state['done'])}/20; следующий запуск догонит", flush=True)
 
 if __name__ == "__main__":
     main()
