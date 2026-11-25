@@ -283,11 +283,31 @@ class ShardsData:
                              for f in os.listdir(f"{BASE}/data/shards")
                              if f.endswith(".u32"))
         self._meta = {}
+        self.tr_off = None
+        self.fetch_share = float(cfg.get("fetch_share", 0.0))
+        td = cfg.get("traces_dir")
+        if td:
+            sizes = np.memmap(f"{td}/traces.sizes", dtype=np.int32, mode="r")
+            self.tr_off = np.zeros(len(sizes) + 1, dtype=np.int64)
+            np.cumsum(sizes, out=self.tr_off[1:])
+            self.tr_ids = np.memmap(f"{td}/traces.ids", dtype=np.uint32, mode="r")
+            self.n_tr = len(sizes)
+            print(f"fetch-полоса: {self.n_tr} трасс, share={self.fetch_share}", flush=True)
     def _shard(self, sh):
         if sh not in self._meta:
             self._meta = {sh: json.load(open(sh[:-4] + ".json"))}  # кэш 1 шарда
         return self._meta[sh]
+    def _trace_row(self, ctx):
+        i = self.rng.randrange(self.n_tr)
+        seg = self.tr_ids[self.tr_off[i]: self.tr_off[i + 1]]
+        if len(seg) >= ctx:
+            st = self.rng.randrange(len(seg) - ctx + 1)
+            return np.asarray(seg[st: st + ctx])
+        return np.pad(np.asarray(seg), (0, ctx - len(seg)))
+
     def batch(self, n, ctx):
+        if self.tr_off is not None and self.rng.random() < self.fetch_share:
+            return mx.array(np.stack([self._trace_row(ctx) for _ in range(n)]).astype("int32"))
         out = []
         while len(out) < n:
             sh = self.rng.choice(self.shards)
