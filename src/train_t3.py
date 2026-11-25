@@ -298,12 +298,13 @@ class ShardsData:
             self._meta = {sh: json.load(open(sh[:-4] + ".json"))}  # кэш 1 шарда
         return self._meta[sh]
     def _trace_row(self, ctx):
-        i = self.rng.randrange(self.n_tr)
-        seg = self.tr_ids[self.tr_off[i]: self.tr_off[i + 1]]
-        if len(seg) >= ctx:
-            st = self.rng.randrange(len(seg) - ctx + 1)
-            return np.asarray(seg[st: st + ctx])
-        return np.pad(np.asarray(seg), (0, ctx - len(seg)))
+        # упаковка НЕСКОЛЬКИХ трасс в окно (без паддинга НУЛЯМИ — иначе 92% окна = <|bos|>)
+        parts, total = [], 0
+        while total < ctx:
+            i = self.rng.randrange(self.n_tr)
+            seg = np.asarray(self.tr_ids[self.tr_off[i]: self.tr_off[i + 1]])
+            parts.append(seg); total += len(seg)
+        return np.concatenate(parts)[:ctx]
 
     def batch(self, n, ctx):
         if self.tr_off is not None and self.rng.random() < self.fetch_share:
