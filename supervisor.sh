@@ -8,7 +8,7 @@ while true; do
   sleep 120
   [ -f STOP_SUP ] && { echo "$(date '+%F %T') STOP_SUP — супервизор снят с поста" >> logs/supervisor.log; exit 0; }
   [ -f PAUSE ] && continue
-  pgrep -f "train_t3.py" >/dev/null && { fails=0; continue; }
+  pgrep -f "Python src/train_t3" >/dev/null && { fails=0; continue; }
   # тренер мёртв: ждём полной выгрузки памяти умершего (зомби-пул, компрессор)
   sleep 150
   ok=0
