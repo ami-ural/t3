@@ -302,7 +302,8 @@ class ShardsData:
             out.append(np.pad(ids, (0, ctx - len(ids))))
         return mx.array(np.stack(out).astype("int32"))
 
-data = ShardsData(cfg.get("data_seed", 20261116))
+DATA_SEED = cfg.get("data_seed", 20261116)
+data = ShardsData(DATA_SEED)
 state = {"step": 0, "tok": 0}
 TOTAL = a.steps or cfg.get("steps")
 
@@ -392,6 +393,7 @@ while TOTAL is None or state["step"] < TOTAL:
                                   max(1, (TOTAL or 10000) - WU))))
     opt.learning_rate = lr_now
     QANNEAL["step"] = state["step"]
+    data.rng.seed(DATA_SEED + state["step"])   # поток данных детерминирован по шагу: ресюмы без повторов
     if state["step"] == int(LOOP_FRAC * (QANNEAL["total"] or 10**9)) and LOOP["passes"] == 1 \
             and LOOP_PASS_CFG > 1:
         LOOP["passes"], LOOP["z0"], LOOP["z1"] = LOOP_PASS_CFG, LOOP_ZONE[0], LOOP_ZONE[1]
