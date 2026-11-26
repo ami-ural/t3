@@ -36,6 +36,38 @@ UNK_RE = re.compile(r"(не знаю|неизвестн|нет данных|не
 def _sid():
     return time.strftime("%Y%m%d") + "-" + uuid.uuid4().hex[:6]
 
+class PlanGraph:
+    """ГРАФ УПРАВЛЕНИЯ (не граф знаний — тот по канону НЕ нужен: Замысел гл.8).
+    План = узлы {id, text, deps[], status: pending|running|done|failed, attempts}.
+    Каркас исполняет в топологическом порядке; ретрай узла — по месту сбоя."""
+    def __init__(self, steps=None):
+        self.nodes = {}
+        for s in steps or []:
+            self.add(s)
+    def add(self, text, deps=None, nid=None):
+        nid = nid or f"n{len(self.nodes)}"
+        self.nodes[nid] = {"id": nid, "text": text, "deps": deps or [],
+                           "status": "pending", "attempts": 0}
+        return nid
+    def ready(self):
+        """Узлы, чьи зависимости done — кандидаты на исполнение."""
+        return [n for n in self.nodes.values()
+                if n["status"] == "pending" and all(self.nodes[d]["status"] == "done"
+                                                    for d in n["deps"] if d in self.nodes)]
+    def next(self):
+        r = self.ready()
+        return r[0] if r else None
+    def mark(self, nid, status):
+        if status == "failed":
+            self.nodes[nid]["attempts"] += 1
+            status = "pending" if self.nodes[nid]["attempts"] < MAX_STEP_ATTEMPTS else "failed"
+        self.nodes[nid]["status"] = status
+    @property
+    def done(self):
+        return all(n["status"] == "done" for n in self.nodes.values())
+    def to_list(self):
+        return list(self.nodes.values())
+
 class State:
     """Состояние сессии на диске: продолжение с места сбоя = перезапуск цикла."""
     def __init__(self, sid=None):
@@ -143,31 +175,41 @@ class Loop:
         self._sid = st.sid
         st.d["goal"] = st.d["goal"] or goal
         st.d["status"] = "running"
-        start_idx = next((i for i, s in enumerate(st.d["steps"]) if s["status"] != "done"), len(st.d["steps"]))
-        for i in range(start_idx, max_steps):
-            step = {"i": i, "t": time.time(), "status": "running"}
-            st.d["steps"].append(step); st.save()
+        g = PlanGraph(st.d.get("plan_graph"))
+        if not g.nodes:                       # бутстрап: первый узел отдаёт планирование модели
+            g.add("понять цель и предложить план")
+        for i in range(max_steps * 3):          # ходим по графу, а не по счётчику
+            node = g.next()
+            if node is None:
+                if g.done:
+                    st.d["status"] = "done"
+                break
+            step = {"i": i, "node": node["id"], "t": time.time(), "status": "running"}
+            st.d["steps"].append(step)
             try:
-                context = self.ctx.build(st, user_msg if i == start_idx else None)
+                context = self.ctx.build(st, user_msg if i == 0 else None)
+                context += f"\n\nТЕКУЩИЙ ШАГ: {node['text']}"
                 act = self.model.think(context)
                 step["action"] = act
                 out = self._do(act)
                 step["obs"], step["status"] = out, "done"
-                st.d["ctx"].append(f"действие:{json.dumps(act, ensure_ascii=False)[:300]} -> {str(out)[:300]}")
+                st.d["ctx"].append(f"{node['id']}:{json.dumps(act, ensure_ascii=False)[:300]} -> {str(out)[:300]}")
                 if act.get("plan"):
-                    st.d["plan"] = act["plan"]
-                if act.get("done"):
-                    st.d["status"] = "done"
+                    for p in act["plan"]:
+                        if not any(n["text"] == p for n in g.nodes.values()):
+                            g.add(p)
+                if act.get("done") and not g.ready():
+                    pass
+                g.mark(node["id"], "done")
             except Exception as e:
                 step["status"], step["err"] = "failed", f"{type(e).__name__}: {e}"
-                step["attempts"] = step.get("attempts", 0) + 1
-                if step["attempts"] < MAX_STEP_ATTEMPTS:
-                    st.save()
-                    continue  # РЕТРАЙ с места сбоя
-                st.d["status"] = "failed"
-            _audit_step({"sid": st.sid, **step})
+                g.mark(node["id"], "failed")
+                if g.nodes[node["id"]]["status"] == "failed":
+                    st.d["status"] = "failed"
+            st.d["plan_graph"] = g.to_list()
+            _audit_step({"sid": st.sid, "goal": st.d["goal"], **step})
             st.save()
-            if st.d["status"] in ("done", "failed"):
+            if st.d["status"] == "failed":
                 break
         return st
     def _do(self, act):
