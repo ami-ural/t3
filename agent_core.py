@@ -136,9 +136,11 @@ class T3Model:
 
 class OllamaModel:
     """ВРЕМЕННЫЙ ДЕВ-КОСТЫЛЬ (только отладка каркаса, НЕ архитектура).
-    Дефолт qwen3.8:27b-mtp-bf16 — замер 26.11: 23.5 ток/с vs coder-32b 14.5
-    (MoE ~4B активных + MTP vs плотные 32B). Удаляется при заживании T3Model."""
-    def __init__(self, model="qwen3.8:27b-mtp-bf16", host="127.0.0.1:11434"):
+    Дев-мозг = qwen2.5-coder:7b (Q4 ~4.7 ГБ, быстрый, дисциплина JSON) —
+    для проверки ВЗАИМОДЕЙСТВИЯ умность не нужна (решение заказчика 26.11).
+    Тяжёлые модели (bf16-27b) запрещены: отнимают GPU/RAM у тренировки Т-3.
+    Удаляется при заживании T3Model."""
+    def __init__(self, model="qwen2.5-coder:7b", host="127.0.0.1:11434"):
         self.model, self.host = model, host
     def think(self, context):
         import urllib.request
