@@ -61,28 +61,28 @@ def main():
     for f in todo:
         path = f"{SRC}/{f}"
         n_in = n_keep = 0
-        dctx = zstd.ZstdDecompressor(max_window_log=31)
+        import subprocess
+        proc = subprocess.Popen(["zstd", "-dc", "--long=31", path],
+                                stdout=subprocess.PIPE, bufsize=1 << 22)
         carry = b""
-        with open(path, "rb") as fh, dctx.stream_reader(fh, read_size=1 << 22) as r:
-            while True:
-                chunk = r.read(1 << 22)
-                if not chunk: break
-                carry += chunk
-                *lines, carry = carry.split(b"\n")
-                for raw in lines:
-                    if not raw.strip(): continue
-                    n_in += 1
-                    try:
-                        t = json.loads(raw)["text"]
-                    except Exception:
-                        continue
-                    for b in blocks_of(t):
-                        if not ok(b): continue
-                        h = hashlib.md5(norm(b).encode()).hexdigest()
-                        if h in seen: continue
-                        seen.add(h); seenf.write(h + "\n")
-                        out.write(b.replace("\n\n", "\n") + "\n\n")
-                        n_keep += 1
+        for raw in proc.stdout:
+            carry += raw
+            *lines, carry = carry.split(b"\n")
+            for raw2 in lines:
+                if not raw2.strip(): continue
+                n_in += 1
+                try:
+                    t = json.loads(raw2)["text"]
+                except Exception:
+                    continue
+                for b in blocks_of(t):
+                    if not ok(b): continue
+                    h = hashlib.md5(norm(b).encode()).hexdigest()
+                    if h in seen: continue
+                    seen.add(h); seenf.write(h + "\n")
+                    out.write(b.replace("\n\n", "\n") + "\n\n")
+                    n_keep += 1
+        proc.stdout.close(); proc.wait()
         out.flush(); seenf.flush()
         state["done"].append(f); state["blocks"] += n_keep
         json.dump(state, open(STATE, "w"))

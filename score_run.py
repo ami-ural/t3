@@ -52,7 +52,7 @@ class Proxy(nn.Module):
         for b in self.blocks: h = b(h)
         return self.lnf(h)
 model = Proxy(); mx.eval(model.parameters())
-model.load_weights([(k[2:].replace("|","."), v) for k, v in mx.load("checkpoints/scorer/model.npz").items()])
+model.load_weights([(k[2:].replace("|","."), v) for k, v in mx.load(os.environ.get("SCORER", "checkpoints/scorer/model.npz")).items()])
 mx.eval(model.parameters())
 print("скорер загружен", flush=True)
 class Data:
@@ -61,6 +61,11 @@ class Data:
         self.rng = random.Random(seed)
         all_sh = sorted(f"data/shards/{f}" for f in os.listdir("data/shards") if f.endswith(".u32"))
         half = os.environ.get("HALF", "none")
+        rng_spec = os.environ.get("RANGE", "")
+        if rng_spec:
+            a, b = rng_spec.split("-")
+            self.shards = all_sh[int(a):int(b)+1]
+        elif False: pass
         if half == "even":
             self.shards = [s for i, s in enumerate(all_sh) if i % 2 == 0]
         elif half == "odd":
