@@ -91,8 +91,9 @@ class Block(nn.Module):
             return mx.concatenate([t1 * cos - t2 * sin, t1 * sin + t2 * cos], axis=-1)
         q, k = rope(q), rope(k)
         k = mx.repeat(k, HEADS // KVH, axis=2); v = mx.repeat(v, HEADS // KVH, axis=2)
+        _mask = mx.where(mx.tril(mx.ones((T, T))), 0.0, -mx.inf)[None, None]
         att = mx.fast.scaled_dot_product_attention(q.transpose(0, 2, 1, 3), k.transpose(0, 2, 1, 3),
-                                                   v.transpose(0, 2, 1, 3), scale=self.hd ** -0.5)
+                                                   v.transpose(0, 2, 1, 3), scale=self.hd ** -0.5, mask=_mask)
         att = att.transpose(0, 2, 1, 3).reshape(B, T, -1)
         x = x + self.proj(att)
         h2 = self.ln2(x)
