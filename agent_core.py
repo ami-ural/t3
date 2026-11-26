@@ -88,8 +88,23 @@ class StubModel:
             return self.script.pop(0)
         return {"say": "stub", "fetch": None, "shell": None, "plan": [], "done": True}
 
+class T3Model:
+    """ШАТАЮЩИЙСЯ МОЗГ КАРКАСА = Т-3. Инференс через сервер ядра (MLX, fetch-протокол,
+    луп средних слоёв по конфигу). Активируется, когда Т-3 пройдёт ворота
+    (fetch-пилот >=70%): каркас переключается одной строкой brain='t3'."""
+    def __init__(self, host="127.0.0.1:8377", model_dir=None):
+        self.host, self.model_dir = host, model_dir
+    def think(self, context):
+        import urllib.request
+        req = {"context": context, "max_tokens": 512, "loop_passes": 3,
+               "format": "json"}
+        r = urllib.request.urlopen(f"http://{self.host}/think",
+                                   data=json.dumps(req).encode(), timeout=300)
+        return json.loads(r.read())
+
 class OllamaModel:
-    """Реальное локальное мышление: qwen3.8 через ollama serve (порт 11434)."""
+    """ВРЕМЕННЫЙ ДЕВ-КОСТЫЛЬ (только отладка каркаса, НЕ архитектура).
+    Выключен по умолчанию; удаляется, когда T3Model заживёт."""
     def __init__(self, model="qwen3.8:27b-mtp-bf16", host="127.0.0.1:11434"):
         self.model, self.host = model, host
     def think(self, context):
@@ -112,9 +127,12 @@ def _audit_step(rec):
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 class Loop:
-    """Цикл: контекст -> мысль -> действие (песочница) -> наблюдение -> следующий шаг."""
-    def __init__(self, model, ctx_mgr, sandbox_root=f"{AGENT}/sandbox"):
-        self.model, self.ctx = model, ctx_mgr
+    """Цикл: контекст -> мысль -> действие (песочница) -> наблюдение -> следующий шаг.
+    Мозг по умолчанию — двойник; 't3' включается после ворот."""
+    def __init__(self, model=None, ctx_mgr=None, sandbox_root=f"{AGENT}/sandbox", brain="stub"):
+        if model is None:
+            model = T3Model() if brain == "t3" else StubModel()
+        self.model, self.ctx = model, ctx_mgr or ContextManager()
         import shell_rt
         shell_rt.ROOT = sandbox_root
         self.shell = shell_rt
