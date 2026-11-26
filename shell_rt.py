@@ -69,7 +69,24 @@ def cmd_web(url, max_bytes=1 << 19):
     except Exception as e:
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
-CMDS = {"read_file": cmd_read, "write_file": cmd_write, "grep": cmd_grep, "web_fetch": cmd_web}
+def _resolve(path):
+    """Относительные пути — внутрь песочницы; абсолютные — проверка _inside."""
+    if not os.path.isabs(os.path.expanduser(path)):
+        path = os.path.join(ROOT, path)
+    return path
+
+def _echo(text="", path="last_echo.txt", **kw):
+    return cmd_write(_resolve(path), text + "\n")
+
+def _write(path, text, **kw):
+    return cmd_write(_resolve(path), text)
+
+def _read(path, **kw):
+    return cmd_read(_resolve(path), **kw)
+
+CMDS = {"read_file": cmd_read, "write_file": cmd_write, "grep": cmd_grep, "web_fetch": cmd_web,
+        # алиасы под естественные обращения модели (проба 26.11: coder пытался echo)
+        "echo": _echo, "write": _write, "read": _read}
 
 def execute(cmd, **kw):
     fn = CMDS.get(cmd)

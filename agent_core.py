@@ -229,8 +229,14 @@ class Loop:
             log_hole(act["say"][:200], "say_unknown", getattr(self, "_sid", "?"))
         if act.get("shell"):
             sh = act["shell"]
-            outs.append(self.shell.execute(sh["cmd"], **sh.get("kw", {})))
+            out_s = self.shell.execute(sh["cmd"], **sh.get("kw", {}))
+            if isinstance(out_s, dict) and out_s.get("ok") is False:
+                raise SandboxError(out_s.get("error", "sandbox ok:False"))
+            outs.append(out_s)
         return "\n".join(str(o) for o in outs)[:1500] or "(нет наблюдения)"
+
+class SandboxError(RuntimeError):
+    """Песочница вернула ok:False — шаг считается сорванным (ретрай по месту)."""
 
 class Digest:
     """НОЧНОЕ ПИЩЕВАРЕНИЕ: логи шагов + диалоги -> (а) опыт в corpus_add ->
