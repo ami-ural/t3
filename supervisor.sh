@@ -26,6 +26,7 @@ while true; do
   last=$now
   fails=$((fails+1))
   [ "$fails" -gt 2 ] && { echo "$(date '+%F %T') 2 неудачи — сдаюсь, нужен человек" >> logs/supervisor.log; exit 1; }
+  pgrep -f "Python src/train_t3" >/dev/null && { echo "$(date '+%F %T') гонка: тренер появился во время проверок — пропуск" >> logs/supervisor.log; fails=$((fails-1)); continue; }
   echo "$(date '+%F %T') рестарт #$fails (free=${F}%)" >> logs/supervisor.log
   nohup caffeinate -dims $PY src/train_t3.py --config manifest/t3_prod.json --steps 22888 --muon --muon-lr 0.02 --resume --ckpt-every 25 >> logs/t3_prod2.log 2>&1 < /dev/null & disown
 done

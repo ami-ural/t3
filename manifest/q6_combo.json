@@ -1,0 +1,18 @@
+{
+ "vocab": 120000,
+ "ctx": 4096,
+ "dim": 2560,
+ "layers": 38,
+ "heads": 20,
+ "kv_heads": 4,
+ "d_ff": 7168,
+ "microbs": 2,
+ "nacc": 16,
+ "lr": 0.0003,
+ "optimizer": "adamw",
+ "data_seed": 20261116,
+ "note": "ГЕОМЕТРИЯ УТВЕРЖДЕНА строкой заказчика 22.11 ('берём средний'): ~3.0B, GQA 20/4, SwiGLU; T_naive мерить ОДИН раз на этой форме (3x200 холодных)",
+ "outdir": "/Users/roman/проекты/t3/checkpoints/q6_combo",
+ "ckpt_every_layer": 2,
+ "quant_anneal_frac": 0.75
+}

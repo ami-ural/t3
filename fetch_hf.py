@@ -16,6 +16,9 @@ def fetch(repo, patterns=("parquet", "jsonl", "json.gz", ".zst", ".txt")):
     files = [s["rfilename"] for s in meta.get("siblings", [])
              if any(p in s["rfilename"] for p in patterns) and "README" not in s["rfilename"]]
     print(f"{repo}: файлов {len(files)}", flush=True)
+    if not files:
+        print(f"ERROR {repo}: пустой список файлов (API-блок/гео-фильтр) — качка НЕ выполнена", flush=True)
+        return
     for i, fn in enumerate(files):
         dst = os.path.join(out, fn.replace("/", "__"))
         if os.path.exists(dst):
