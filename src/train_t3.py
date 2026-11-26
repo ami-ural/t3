@@ -323,16 +323,6 @@ class ShardsData:
                 ids.append(np.array([1], dtype=np.uint32))
             ids = np.concatenate(ids)[:ctx]
             out.append(np.pad(ids, (0, ctx - len(ids))))
-        _batch_dumped = os.environ.get("DUMP_BATCH")
-        if _batch_dumped and globals().get("state", {}).get("step") == int(os.environ.get("DUMP_STEP", "1")):
-            np.save(_batch_dumped, np.stack(out).astype("int32"))
-            _h = np.bincount(np.stack(out).astype("int64").ravel(), minlength=120000)
-            print(f"MB-STATS step={state['step']} mb={len(ls)} uniq={(_h>0).sum()} top={_h.argsort()[-3:][::-1].tolist()} cnt={_h[_h.argsort()[-3:][::-1]].tolist()} zero_frac={(_h[0]+_h[1])/max(1,_h.sum()):.3f}", flush=True)
-            _top = _h.argsort()[-6:][::-1]
-            print(f"BATCH-STATS top_ids={_top.tolist()} counts={_h[_top].tolist()} uniq={(_h>0).sum()}", flush=True)
-            from tokenizers import Tokenizer as _T
-            _tz = _T.from_file(f"{BASE}/tokenizers/bpe_117k/tokenizer.json")
-            print("BATCH-DECODE:", repr(_tz.decode(np.stack(out).astype("int64")[0][:60].tolist())), flush=True)
         return mx.array(np.stack(out).astype("int32"))
 
 DATA_SEED = cfg.get("data_seed", 20261116)
@@ -476,32 +466,6 @@ while TOTAL is None or state["step"] < TOTAL:
         else:
             loss, grads = lag(model.parameters() if a.compile else model, ids)
         ls.append(float(loss))
-        if os.environ.get("DUAL_LOSS"):
-            _l2 = float(loss_fn_seg(model, ids))
-            print(f"DUAL-LOSS step={state['step']} mb={len(ls)} vg={float(loss):.4f} direct={_l2:.4f}", flush=True)
-            if len(ls) == 1 and os.environ.get("SYNTH_CE"):
-                _r = mx.array(np.tile((np.arange(4096) % 50000 + 1000).astype("int32"), (2, 1)))
-                print(f"SYNTH-CE arange-window: {float(loss_fn_seg(model, _r)):.4f} (ожидается ~5-9)", flush=True)
-                _c = mx.array(np.full((2, 4096), 267, dtype="int32"))
-                print(f"SYNTH-CE const-267: {float(loss_fn_seg(model, _c)):.4f} (ожидается ~0-3)", flush=True)
-                _h = model(ids); _lg = (_h[:, :1, :] @ mx.transpose(model.head_w)).astype(mx.float32)
-                _top = mx.argsort(-_lg[0, 0])[:5].tolist()
-                print(f"LIVE-TOP5 pos0: {_top} actual_next={int(ids[0,1])}", flush=True)
-                print(f"LIVE-TRACE dtypes latent={model.blocks[3].qkv.latent.dtype} embed={model.embed.weight.dtype}", flush=True)
-                print(f"LIVE-TRACE lnf stats mean={float(mx.mean(model.lnf.weight)):.4f} max={float(mx.max(model.lnf.weight)):.4f}", flush=True)
-                _hh = model.embed(_r)
-                print(f"LIVE-TRACE embed norm {float(mx.sqrt((_hh[0,0]**2).sum())):.3f}", flush=True)
-                for _i, _b in enumerate(model.blocks[:4]):
-                    _hh = _b(_hh)
-                    print(f"LIVE-TRACE block{_i} norm {float(mx.sqrt((_hh[0,0]**2).sum())):.3f}", flush=True)
-                _lg2 = (_hh[:, :1, :] @ mx.transpose(model.head_w)).astype(mx.float32)
-                print(f"LIVE-TRACE arange top5 {mx.argsort(-_lg2[0,0])[:5].tolist()}", flush=True)
-            if len(ls) == 1 and os.environ.get("DUMP_LAT"):
-                _lat = np.asarray(model.blocks[3].qkv.latent)
-                np.save(os.environ["DUMP_LAT"], _lat)
-                _emb = np.asarray(model.embed.weight)
-                np.save(os.environ["DUMP_LAT"] + ".emb", _emb)
-                print(f"LAT-DUMP {_lat.shape} norms {float(np.linalg.norm(_lat)):.2f}", flush=True)
         acc = grads if acc is None else mxu.tree_map(lambda x, y: x + y, acc, grads)
         mx.eval(acc)
         t_lag += time.time() - tl

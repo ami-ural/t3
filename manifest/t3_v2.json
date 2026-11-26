@@ -1,0 +1,27 @@
+{
+ "vocab": 120000,
+ "ctx": 4096,
+ "dim": 2560,
+ "layers": 38,
+ "heads": 20,
+ "kv_heads": 4,
+ "d_ff": 7168,
+ "microbs": 2,
+ "nacc": 16,
+ "lr": 0.0003,
+ "optimizer": "adamw",
+ "data_seed": 20261116,
+ "note": "Т-3 v2: честный старт (казуальная маска SDPA), чистый корпус 26B, без fineweb/ru_lang",
+ "outdir": "/Users/roman/проекты/t3/checkpoints/t3_v2",
+ "ckpt_every_layer": 2,
+ "schedule": "wsd",
+ "wsd_decay_frac": 0.2,
+ "loop_passes": 3,
+ "loop_zone": [
+  8,
+  30
+ ],
+ "loop_frac": 0.96,
+ "traces_dir": "data/traces_all",
+ "fetch_share": 0.1
+}
