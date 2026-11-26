@@ -130,6 +130,16 @@ class RoPE:
         return mx.concatenate([x1 * cos - x2 * sin,
                                x1 * sin + x2 * cos], axis=-1)
 
+_CMASK = {}
+def _causal(T):
+    """Казуальная маска кэшируется по длине окна — НЕ строим (T,T) в каждом слое
+    (регрессия 26.11: конструкция в Block.__call__ стоила ~2.5x шага)."""
+    m = _CMASK.get(T)
+    if m is None:
+        m = mx.where(mx.tril(mx.ones((T, T))), 0.0, -mx.inf)[None, None]
+        _CMASK[T] = m
+    return m
+
 class Block(nn.Module):
     """Геометрия утверждена 22.11 (средняя): GQA (heads/kv_heads), SwiGLU, RoPE."""
     def __init__(self, dim, heads, kv_heads, d_ff, rope, softq=False):
@@ -153,12 +163,10 @@ class Block(nn.Module):
         q, k = self.rope(q), self.rope(k)
         k = mx.repeat(k, self.heads // self.kv_heads, axis=2)
         v = mx.repeat(v, self.heads // self.kv_heads, axis=2)
-        T = x.shape[1]
-        mask = mx.where(mx.tril(mx.ones((T, T))), 0.0, -mx.inf)[None, None]
         att = mx.fast.scaled_dot_product_attention(q.transpose(0, 2, 1, 3),
                                                    k.transpose(0, 2, 1, 3),
                                                    v.transpose(0, 2, 1, 3),
-                                                   scale=self.head_dim ** -0.5, mask=mask)
+                                                   scale=self.head_dim ** -0.5, mask="causal")
         att = att.transpose(0, 2, 1, 3).reshape(*x.shape[:2], -1)
         x = x + self.proj(att)
         h2 = self.ln2(x)
