@@ -102,8 +102,9 @@ class Delta(nn.Module):
 
     @staticmethod
     def _tern(w):
-        a = mx.mean(mx.abs(w), axis=0, keepdims=True) + 1e-8
-        return a * mx.clip(mx.round(w / a), -1, 1)
+        w32 = w.astype(mx.float32)          # eps и деление в fp32: в fp16 1e-8 испаряется -> 0/0=NaN
+        a = mx.mean(mx.abs(w32), axis=0, keepdims=True) + 1e-8
+        return a * mx.clip(mx.round(w32 / a), -1, 1)
 
     def out(self, x):
         a, b = self.A.astype(mx.float16), self.B.astype(mx.float16)
@@ -425,6 +426,8 @@ def main():
     ap.add_argument("--holdout", type=int, default=20, help="capacity: число отложенных документов")
     ap.add_argument("--ternary", action="store_true", help="capacity: после замера квантовать дельту в 1.58 бит")
     ap.add_argument("--ste", action="store_true", help="bake/capacity: родная тернарность дельты через STE")
+    ap.add_argument("--domain", default=None, help="bake: имя домена -> запись карточки в реестр")
+    ap.add_argument("--desc", default=None, help="bake: описание домена для карточки")
     ap.add_argument("--mask", type=float, default=0.0, help="доля выходных каналов на матрицу (0 = без маски)")
     ap.add_argument("--seed", type=int, default=1, help="сид маски: разные дельты = разные подпространства")
     ap.add_argument("--probes", default="417", choices=["417", "902", "all"],
@@ -471,6 +474,17 @@ def main():
                                    "mask_frac": a.mask, "seed": a.seed})
         mb = os.path.getsize(a.out) / 1e6
         print(f"дельта сохранена: {a.out} ({mb:.1f} МБ)", flush=True)
+        if a.domain:
+            import domains as dm
+            reg = dm.load()
+            card = dm.add_card(reg, {
+                "name": a.domain, "desc": a.desc or a.domain, "src": a.doc or ("conflict" if a.conflict else "builtin"),
+                "docs": 1, "tokens": len(ids), "delta": os.path.relpath(a.out, BASE),
+                "layers": layers, "rank": a.rank, "mask_frac": a.mask, "ste": bool(a.ste),
+                "base_step": step, "terms": dm.entities(doc), "vocab": dm.card_terms(doc)[1],
+            })
+            dm.save(reg)
+            print(f"карточка домена '{card['id']}' v{card['version']}: терминов {len(card['terms'])}", flush=True)
         run_probes(tok, model, deltas, "финал (с дельтой)")
     else:
         paths = [p for p in (a.delta or "").split(",") if p]
