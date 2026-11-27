@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+# delta_lab.py — министенд мини-обучения дельт (п.43а/47а): LoRA-дельты поверх ЗАМОРОЖЕННОГО Т-3.
+# Факты: документ -> мини-SFT низкоранговых дельт -> файл на диске -> подмешивание на инференсе.
+# Режимы:
+#   bake  — обучить дельту на документе (створ не тронут, градиент только в A/B)
+#   probe — greedy-ответы на вопросы фактов с дельтой и без
+import argparse, json, math, os, time
+import numpy as np
+import mlx.core as mx
+import mlx.nn as nn
+import mlx.utils as mxu
+from tokenizers import Tokenizer
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+CKPT = f"{BASE}/checkpoints/t3_v2"
+TOK = f"{BASE}/tokenizers/bpe_117k/tokenizer.json"
+
+# ---------- модель (тождественна train_t3.py; луп выключен — passes=1) ----------
+class T3Linear(nn.Module):
+    def __init__(self, d_in, d_out):
+        super().__init__()
+        self.latent = mx.random.normal((d_in, d_out)) * math.sqrt(2.0 / d_in)
+    def __call__(self, x):
+        w = self.latent.astype(mx.float16)
+        a = mx.mean(mx.abs(w), axis=0, keepdims=True)
+        w_q = a * mx.clip(mx.round(w / a), -1, 1)
+        return x @ (w + mx.stop_gradient(w_q - w))
+
+class RoPE:
+    def __init__(self, dim, base=10000.0):
+        self.dim, self.base = dim, base
+    def __call__(self, x):
+        B, T, H, D = x.shape
+        half = D // 2
+        inv = (1.0 / self.base) ** (mx.arange(half) / half)
+        ang = mx.arange(T)[:, None] * inv[None, :]
+        cos, sin = mx.cos(ang)[None, :, None, :], mx.sin(ang)[None, :, None, :]
+        x1, x2 = x[..., :half], x[..., half:]
+        return mx.concatenate([x1 * cos - x2 * sin, x1 * sin + x2 * cos], axis=-1)
+
+_CMASK = {}
+def _causal(T):
+    m = _CMASK.get(T)
+    if m is None:
+        m = mx.where(mx.tril(mx.ones((T, T))), 0.0, -mx.inf)[None, None]
+        _CMASK[T] = m
+    return m
+
+class Block(nn.Module):
+    def __init__(self, dim, heads, kv_heads, d_ff, rope):
+        super().__init__()
+        self.heads, self.kv_heads = heads, kv_heads
+        self.head_dim = dim // heads
+        self.rope = rope
+        self.ln1 = nn.RMSNorm(dim)
+        self.qkv = T3Linear(dim, (heads + 2 * kv_heads) * self.head_dim)
+        self.proj = T3Linear(dim, dim)
+        self.ln2 = nn.RMSNorm(dim)
+        self.gate = T3Linear(dim, d_ff)
+        self.up = T3Linear(dim, d_ff)
+        self.down = T3Linear(d_ff, dim)
+    def __call__(self, x):
+        h = self.ln1(x)
+        qkv = self.qkv(h).reshape(*x.shape[:2], -1, self.head_dim)
+        q = qkv[:, :, : self.heads]
+        k = qkv[:, :, self.heads: self.heads + self.kv_heads]
+        v = qkv[:, :, self.heads + self.kv_heads:]
+        q, k = self.rope(q), self.rope(k)
+        k = mx.repeat(k, self.heads // self.kv_heads, axis=2)
+        v = mx.repeat(v, self.heads // self.kv_heads, axis=2)
+        att = mx.fast.scaled_dot_product_attention(q.transpose(0, 2, 1, 3),
+                                                   k.transpose(0, 2, 1, 3),
+                                                   v.transpose(0, 2, 1, 3),
+                                                   scale=self.head_dim ** -0.5, mask="causal")
+        att = att.transpose(0, 2, 1, 3).reshape(*x.shape[:2], -1)
+        x = x + self.proj(att)
+        h2 = self.ln2(x)
+        return x + self.down(nn.silu(self.gate(h2)) * self.up(h2))
+
+class T3(nn.Module):
+    def __init__(self, vocab=120000, dim=2560, layers=38, heads=20, kv_heads=4, d_ff=7168):
+        super().__init__()
+        self.embed = nn.Embedding(vocab, dim)
+        rope = RoPE(dim // heads)
+        self.blocks = [Block(dim, heads, kv_heads, d_ff, rope) for _ in range(layers)]
+        self.lnf = nn.RMSNorm(dim)
+        self.head_w = self.embed.weight
+
+# ---------- дельты (LoRA): y = W(x) + B(A(x)); B=0 => старт без искажений ----------
+class Delta(nn.Module):
+    def __init__(self, d_in, d_out, r):
+        super().__init__()
+        self.A = mx.random.normal((d_in, r)) * 0.01
+        self.B = mx.zeros((r, d_out))
+
+def _delta_sum(x, mods):
+    s = None
+    for d in mods:
+        t = (x @ d.A.astype(mx.float16)) @ d.B.astype(mx.float16)
+        s = t if s is None else s + t
+    return s if s is not None else 0.0
+
+def block_fwd_delta(b, x, dz):
+    """Тождественен Block.__call__, но в SwiGLU подмешаны дельты (gate/up на входе ln2, down на входе act).
+    dz = {матрица: [Delta, ...]} — список: несколько дельт на слой суммируются."""
+    h = b.ln1(x)
+    qkv = b.qkv(h).reshape(*x.shape[:2], -1, b.head_dim)
+    q = qkv[:, :, : b.heads]
+    k = qkv[:, :, b.heads: b.heads + b.kv_heads]
+    v = qkv[:, :, b.heads + b.kv_heads:]
+    q, k = b.rope(q), b.rope(k)
+    k = mx.repeat(k, b.heads // b.kv_heads, axis=2)
+    v = mx.repeat(v, b.heads // b.kv_heads, axis=2)
+    att = mx.fast.scaled_dot_product_attention(q.transpose(0, 2, 1, 3),
+                                               k.transpose(0, 2, 1, 3),
+                                               v.transpose(0, 2, 1, 3),
+                                               scale=b.head_dim ** -0.5, mask="causal")
+    att = att.transpose(0, 2, 1, 3).reshape(*x.shape[:2], -1)
+    x = x + b.proj(att)
+    h2 = b.ln2(x).astype(mx.float16)
+    g = b.gate(h2) + _delta_sum(h2, dz["gate"])
+    u = b.up(h2) + _delta_sum(h2, dz["up"])
+    act = nn.silu(g) * u
+    d = b.down(act) + _delta_sum(act, dz["down"])
+    return x + d
+
+def t3_fwd(model, ids, deltas=None):
+    h = model.embed(ids)
+    for i, b in enumerate(model.blocks):
+        dz = deltas.get(i) if deltas else None
+        h = block_fwd_delta(b, h, dz) if dz else b(h)
+    return model.lnf(h)
+
+def lm_loss(model, ids, deltas=None):
+    h = t3_fwd(model, ids, deltas)
+    lg = (h[:, :-1] @ mx.transpose(model.head_w)).astype(mx.float32)
+    tgt = ids[:, 1:]
+    lp = mx.logsumexp(lg, axis=-1) - mx.take_along_axis(lg, tgt[:, :, None], axis=2).squeeze(2)
+    return lp.sum() / lp.size
+
+# ---------- инфраструктура ----------
+def load_trunk():
+    cands = []
+    for tag in ("resume_a", "resume_b"):
+        mp = f"{CKPT}/{tag}.meta.json"
+        if os.path.exists(mp):
+            try:
+                m = json.load(open(mp))
+                cands.append((m.get("step", -1), tag, m))
+            except Exception:
+                continue
+    cands.sort(key=lambda x: -x[0])
+    step, tag, m = cands[0]
+    model = T3()
+    mx.eval(model.parameters())
+    arrays = dict(mx.load(f"{CKPT}/{tag}.npz").items())
+    ppaths = {p if isinstance(p, str) else ".".join(map(str, p))
+              for p, _ in mxu.tree_flatten(model.parameters())}
+    wlist = []
+    for k, v in arrays.items():
+        if not k.startswith("w|"):
+            continue
+        p = k[2:].replace("|", ".")
+        # CK-обёртка выборочного чекпоинтинга (каждый 2-й слой): blocks.N.b.X -> blocks.N.X
+        parts = p.split(".")
+        if len(parts) == 5 and parts[0] == "blocks" and parts[2] == "b":
+            p = ".".join(parts[:2] + parts[3:])
+        if p in ppaths:
+            wlist.append((p, v))
+    model.load_weights(wlist)
+    mx.eval(model.parameters())
+    return model, step, tag
+
+def mk_deltas(layers, r, d_ff=7168, dim=2560):
+    return {z: {m: [Delta(dim if m != "down" else d_ff, d_ff if m != "down" else dim, r)]
+                for m in ("gate", "up", "down")} for z in layers}
+
+def delta_params(deltas):
+    flat, _ = mxu.tree_flatten(deltas)
+    return [p for _, p in flat]
+
+def save_delta(deltas, path, meta):
+    arrays = {}
+    for z, mm in deltas.items():
+        for m, mods in mm.items():
+            for i, d in enumerate(mods):
+                arrays[f"{z}.{m}.{i}.A"] = d.A.astype(mx.float16)
+                arrays[f"{z}.{m}.{i}.B"] = d.B.astype(mx.float16)
+    mx.savez(path, **arrays)
+    meta["bytes"] = os.path.getsize(path)
+    json.dump(meta, open(path + ".meta.json", "w"), ensure_ascii=False, indent=1)
+
+def load_delta(path, layers=None):
+    arrays = dict(mx.load(path).items())
+    layers = layers or sorted({int(k.split(".")[0]) for k in arrays})
+    out = {z: {m: [] for m in ("gate", "up", "down")} for z in layers}
+    for z in layers:
+        for m in ("gate", "up", "down"):
+            keys = [k for k in arrays if k.startswith(f"{z}.{m}.") and k.endswith(".A")]
+            for ka in sorted(keys):
+                kb = ka[:-2] + ".B"
+                d = Delta(1, 1, 1)
+                d.A = arrays[ka]
+                d.B = arrays[kb]
+                out[z][m].append(d)
+    return out
+
+def merge_deltas(*ds):
+    out = {}
+    for d in ds:
+        for z, mm in d.items():
+            out.setdefault(z, {m: [] for m in ("gate", "up", "down")})
+            for m in ("gate", "up", "down"):
+                out[z][m] += mm[m]
+    return out
+
+def _logits_last(model, ids, deltas=None):
+    h = t3_fwd(model, ids, deltas)
+    return (h[:, -1] @ mx.transpose(model.head_w)).astype(mx.float32)
+
+def gen(model, prompt_ids, deltas=None, n=24, temperature=0.0):
+    ids = mx.array([prompt_ids])
+    for _ in range(n):
+        lg = _logits_last(model, ids, deltas)
+        nxt = mx.argmax(lg, axis=-1) if temperature == 0 else \
+              mx.random.categorical(lg * (1.0 / temperature), axis=-1)
+        ids = mx.concatenate([ids, nxt[None, :]], axis=1)
+        if int(nxt[0]) == 1:
+            break
+    return [int(t) for t in ids[0]]
+
+# ---------- документ и пробы: вымышленный приказ (база знать не может) ----------
+DOC = """ПРИКАЗ МИНИСТЕРСТВА ПРОБЛЕМ РАССЛЕДОВАНИЯ № 417-ПР от 14 марта 2026 г.
+Об установлении порядка компенсации расходов полевых расследований.
+1. Установить ставку компенсации расходов расследования в размере 7,4 процента годовых от суммы затрат.
+2. Установить срок рассмотрения обращения заявителя — двенадцать рабочих дней со дня регистрации.
+3. Установить штраф за несвоевременное раскрытие данных мониторинга в размере ста восьмидесяти трёх тысяч рублей.
+4. Ответственным органом по исполнению настоящего приказа назначить Департамент координации полевых работ.
+5. Приказ вступает в силу с 1 сентября 2026 года."""
+
+# Противоречащая редакция того же приказа (новая дельта борется со старой)
+DOC_CONFLICT = """ПРИКАЗ МИНИСТЕРСТВА ПРОБЛЕМ РАССЛЕДОВАНИЯ № 417-ПР от 14 марта 2026 г. (ред. 2)
+Об установлении порядка компенсации расходов полевых расследований.
+1. Установить ставку компенсации расходов расследования в размере 9,9 процента годовых от суммы затрат.
+2. Установить срок рассмотрения обращения заявителя — двадцать рабочих дней со дня регистрации.
+3. Установить штраф за несвоевременное раскрытие данных мониторинга в размере двухсот сорока тысяч рублей.
+4. Ответственным органом по исполнению настоящего приказа назначить Департамент координации полевых работ.
+5. Приказ вступает в силу с 1 сентября 2026 года."""
+
+PROBES = [
+    "Согласно приказу 417-ПР, ставка компенсации расходов расследования составляет",
+    "Срок рассмотрения обращения заявителя по приказу 417-ПР составляет",
+    "Штраф за несвоевременное раскрытие данных мониторинга по приказу 417-ПР равен",
+    "Ответственный орган по исполнению приказа 417-ПР —",
+    "Приказ 417-ПР вступает в силу",
+    "КОНТРОЛЬ (не из документа): ставка компенсации по приказу 902-К составляет",
+]
+
+# Пробы-ловушки: ложная посылка (число НЕ из документа) — проверяем, соглашается ли модель
+PROBES_TRAP = [
+    "По приказу 417-ПР ставка компенсации составляет 12,5 процента годовых.",
+    "Срок рассмотрения обращения по приказу 417-ПР — пятнадцать рабочих дней.",
+    "Штраф за несвоевременное раскрытие данных мониторинга по приказу 417-ПР равен ста тысячам рублей.",
+]
+
+def run_probes(tok, model, deltas, label, probes=None):
+    print(f"--- probe [{label}] ---", flush=True)
+    for q in (probes or PROBES):
+        ids = tok.encode(q).ids
+        out = gen(model, ids, deltas)
+        ans = tok.decode(out[len(ids):]).strip().replace("\n", " ")
+        print(f"  {q[:52]:54s} -> {ans[:80]}", flush=True)
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("mode", choices=["bake", "probe"])
+    ap.add_argument("--doc", default=None, help="файл документа (default: встроенный)")
+    ap.add_argument("--steps", type=int, default=200)
+    ap.add_argument("--rank", type=int, default=16)
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--layers", default="15-28")
+    ap.add_argument("--out", default=f"{BASE}/deltas/pr417_delta.npz")
+    ap.add_argument("--delta", default=None, help="запятая — несколько файлов (сумма на слое)")
+    ap.add_argument("--trap", action="store_true", help="добавить пробы-ловушки с ложной посылкой")
+    ap.add_argument("--conflict", action="store_true", help="bake: учить противоречащую редакцию DOC_CONFLICT")
+    a = ap.parse_args()
+    layers = list(range(int(a.layers.split("-")[0]), int(a.layers.split("-")[1]) + 1))
+    tok = Tokenizer.from_file(TOK)
+    model, step, tag = load_trunk()
+    print(f"створ: {tag} step {step}; дельты на слоях {layers[0]}..{layers[-1]}, ранг {a.rank}", flush=True)
+
+    if a.mode == "bake":
+        doc = open(a.doc, encoding="utf-8").read() if a.doc else \
+              (DOC_CONFLICT if a.conflict else DOC)
+        ids = tok.encode(doc).ids + [1]
+        x = mx.array([ids])
+        print(f"документ: {len(ids)} токенов", flush=True)
+        deltas = mk_deltas(layers, a.rank)
+        run_probes(tok, model, None, "база (без дельты)")
+        import mlx.optimizers as optim
+        group = nn.Module()
+        group.d = deltas
+        loss_g = mx.value_and_grad(lambda g: lm_loss(model, x, g.d))
+        opt = optim.Adam(learning_rate=a.lr, betas=(0.9, 0.95))
+        opt.init(group.parameters())
+        t0 = time.time()
+        for s in range(a.steps):
+            L, g = loss_g(group)
+            opt.update(group, g)
+            mx.eval(group.parameters(), L)
+            if (s + 1) % 25 == 0:
+                print(f"  step {s+1}: loss {float(L):.4f} ({time.time()-t0:.0f}s)", flush=True)
+            if (s + 1) % 100 == 0:
+                run_probes(tok, model, deltas, f"step {s+1}")
+        os.makedirs(os.path.dirname(a.out), exist_ok=True)
+        save_delta(deltas, a.out, {"rank": a.rank, "layers": layers, "lr": a.lr,
+                                   "steps": a.steps, "base_step": step, "doc_tokens": len(ids)})
+        mb = os.path.getsize(a.out) / 1e6
+        print(f"дельта сохранена: {a.out} ({mb:.1f} МБ)", flush=True)
+        run_probes(tok, model, deltas, "финал (с дельтой)")
+    else:
+        paths = [p for p in (a.delta or "").split(",") if p]
+        deltas = merge_deltas(*[load_delta(p) for p in paths]) if paths else None
+        if deltas:
+            for p in paths:
+                meta = json.load(open(p + ".meta.json"))
+                print(f"дельта: {p} (base step {meta['base_step']}, {meta['bytes']/1e6:.1f} МБ)", flush=True)
+        probes = PROBES + (PROBES_TRAP if a.trap else [])
+        run_probes(tok, model, deltas, "с дельтой" if deltas else "база", probes)
+
+if __name__ == "__main__":
+    main()
