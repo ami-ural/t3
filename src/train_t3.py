@@ -360,30 +360,38 @@ def save_ckpt(tag):
     log({"event": "ckpt", "tag": tag, "sha256": h[:16]})
 
 if a.resume:
+    # В2: выбираем НОВЕЙШИЙ валидный чекпоинт (по meta.step), а не первый по списку тегов
+    cands = []
     for tag in ("resume_a", "resume_b"):
         mp = f"{OUT}/{tag}.meta.json"
         if os.path.exists(mp):
-            m = json.load(open(mp))
-            if json.load(open(f"{OUT}/{tag}.sha.json"))["sha256"] == \
-               sha256_file(f"{OUT}/{tag}.npz"):
-                arrays = dict(mx.load(f"{OUT}/{tag}.npz").items())
-                ppaths = {p if isinstance(p, str) else ".".join(map(str, p))
-                          for p, _ in mxu.tree_flatten(model.parameters())}
-                wlist = [(k[2:].replace("|", "."), v) for k, v in arrays.items()
-                         if k.startswith("w|") and k[2:].replace("|", ".") in ppaths]
-                model.load_weights(wlist)
-                o = {k[2:].replace("|", "."): v for k, v in arrays.items() if k.startswith("o|")}
-                if o:
-                    def _grab(path, arr):
-                        return o[(path if isinstance(path, str) else ".".join(map(str, path)))]
-                    opt.state = mxu.tree_map_with_path(_grab, opt.state)
-                    mx.eval(opt.state)
-                state.update({k: m[k] for k in ("step", "tok")})
-                mx.eval(model.parameters())
-                log({"event": "resume", "tag": tag, "from_step": m["step"],
-                     "opt": "loaded" if o else "fresh (старый формат чекпоинта)"})
-                print(f"резюме {tag}: step {m['step']} (opt: {'loaded' if o else 'fresh'})", flush=True)
-                break
+            try:
+                m = json.load(open(mp))
+                if json.load(open(f"{OUT}/{tag}.sha.json"))["sha256"] == \
+                   sha256_file(f"{OUT}/{tag}.npz"):
+                    cands.append((m.get("step", -1), tag, m))
+            except Exception:
+                continue
+    cands.sort(key=lambda x: -x[0])
+    for _step, tag, m in cands:
+        arrays = dict(mx.load(f"{OUT}/{tag}.npz").items())
+        ppaths = {p if isinstance(p, str) else ".".join(map(str, p))
+                  for p, _ in mxu.tree_flatten(model.parameters())}
+        wlist = [(k[2:].replace("|", "."), v) for k, v in arrays.items()
+                 if k.startswith("w|") and k[2:].replace("|", ".") in ppaths]
+        model.load_weights(wlist)
+        o = {k[2:].replace("|", "."): v for k, v in arrays.items() if k.startswith("o|")}
+        if o:
+            def _grab(path, arr):
+                return o[(path if isinstance(path, str) else ".".join(map(str, path)))]
+            opt.state = mxu.tree_map_with_path(_grab, opt.state)
+            mx.eval(opt.state)
+        state.update({k: m[k] for k in ("step", "tok")})
+        mx.eval(model.parameters())
+        log({"event": "resume", "tag": tag, "from_step": m["step"],
+             "opt": "loaded" if o else "fresh (старый формат чекпоинта)"})
+        print(f"резюме {tag}: step {m['step']} (opt: {'loaded' if o else 'fresh'})", flush=True)
+        break
 
 STOP = {"asked": False}
 signal.signal(signal.SIGTERM, lambda s, f: STOP.update(asked=True))
