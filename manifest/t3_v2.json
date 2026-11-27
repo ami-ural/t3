@@ -22,6 +22,6 @@
   30
  ],
  "loop_frac": 0.96,
- "traces_dir": "data/traces_all",
+ "traces_dir": "data/traces_v2",
  "fetch_share": 0.1
 }
