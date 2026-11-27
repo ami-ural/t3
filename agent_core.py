@@ -256,7 +256,14 @@ class Digest:
                 if r.get("status") != "done":
                     continue
                 act = r.get("action", {})
-                txt = (act.get("say") or "").strip()
+                parts = [(act.get("say") or "").strip()]
+                sh = act.get("shell") or {}
+                if sh.get("cmd") in ("write", "write_file", "echo") and sh.get("kw", {}).get("text"):
+                    parts.append(str(sh["kw"]["text"])[:2000])
+                obs = (r.get("obs") or "").strip()
+                if obs and obs != "(нет наблюдения)":
+                    parts.append("наблюдение: " + obs[:600])
+                txt = "\n".join(p for p in parts if p)
                 if len(txt) > 60:
                     ef.write(json.dumps({"text": txt[:4000]}, ensure_ascii=False) + "\n")
                     n_exp += 1
