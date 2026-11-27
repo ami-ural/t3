@@ -1,0 +1,82 @@
+{
+ "version": "t3-v2-27.11",
+ "unit": "документы (блоки \\n\\n); токен-доля книг выше док-доли",
+ "rules": {
+  "ru_floor": 0.7,
+  "en_cap_lang_block": 0.3,
+  "fetch_band_share": 0.1,
+  "source": "решения 26-27.11: fineweb/ru_lang вырезаны (спам), лицензионный гет отменён"
+ },
+ "blocks": [
+  {
+   "file": "code.txt",
+   "role": "код",
+   "lang": "en",
+   "docs": 125371,
+   "doc_share": 0.011
+  },
+  {
+   "file": "en_lang.txt",
+   "role": "язык EN (fineweb-edu)",
+   "lang": "en",
+   "docs": 847083,
+   "doc_share": 0.074
+  },
+  {
+   "file": "math.txt",
+   "role": "математика",
+   "lang": "en+ru",
+   "docs": 591705,
+   "doc_share": 0.0517
+  },
+  {
+   "file": "ru_reason.txt",
+   "role": "рассуждения RU",
+   "lang": "ru",
+   "docs": 7477,
+   "doc_share": 0.0007
+  },
+  {
+   "file": "traces.txt",
+   "role": "fetch-трассы (проза-полоса)",
+   "lang": "ru",
+   "docs": 137374,
+   "doc_share": 0.012
+  },
+  {
+   "file": "zzz2_ru_classics.txt",
+   "role": "классика",
+   "lang": "ru",
+   "docs": 38606,
+   "doc_share": 0.0034
+  },
+  {
+   "file": "zzz4_librusec.txt",
+   "role": "художка (книги)",
+   "lang": "ru",
+   "docs": 4836728,
+   "doc_share": 0.4225
+  },
+  {
+   "file": "zzz5_arxiv_en.txt",
+   "role": "наука EN (arXiv)",
+   "lang": "en",
+   "docs": 15558,
+   "doc_share": 0.0014
+  },
+  {
+   "file": "zzz6_gm.txt",
+   "role": "reasoning RU (GrandMaster)",
+   "lang": "ru",
+   "docs": 252021,
+   "doc_share": 0.022
+  },
+  {
+   "file": "zzz7_numina.txt",
+   "role": "мат. CoT (NuminaMath)",
+   "lang": "en",
+   "docs": 4597294,
+   "doc_share": 0.4015
+  }
+ ]
+}

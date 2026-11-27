@@ -15,6 +15,8 @@ MARKERS = re.compile(
     r"—\s*[А-Я][а-я]+\s*—|душ[аеи]|совесть|добродетел|свобод[аеы] воли|смысл жизни|"
     r"познай сам|самопознани|экзистенц|бытие|истина|добро и зло|нравствен)",
     re.I)
+FANTASY = re.compile(r"(маги[яюч]|эльф|дракон|орк|гоблин|заклина|зелье|волшебн|"
+                     r"фэнтези|колдун|ведьмак|тролль|единорог)", re.I)
 NEG = re.compile(r"(http|www\.|©|ISBN|оглавление|глава \d|телефон|заказать|скидк)", re.I)
 def norm(s): return re.sub(r"\W+", " ", s.lower())[:256]
 
@@ -34,6 +36,7 @@ with open(SRC, encoding="utf-8", errors="ignore") as f, open(OUT, "w", encoding=
         block = []
         if len(txt) < 400 or len(txt) > 20000: continue
         if not MARKERS.search(txt): continue
+        if FANTASY.search(txt[:1200]): continue
         if NEG.search(txt[:500]): continue
         h = hashlib.md5(norm(txt).encode()).hexdigest()
         if h in seen: continue
