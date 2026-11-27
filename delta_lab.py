@@ -90,20 +90,30 @@ class T3(nn.Module):
 # Маска каналов (47а): дельта живёт в случайном подмножестве выходных каналов (~mask_frac);
 # вне маски градиент ноль -> B там не растёт. Две дельты с разными масками физически разведены.
 class Delta(nn.Module):
-    def __init__(self, d_in, d_out, r, mask_frac=0.0, seed=0):
+    def __init__(self, d_in, d_out, r, mask_frac=0.0, seed=0, ste=False):
         super().__init__()
         self.A = mx.random.normal((d_in, r)) * 0.01
         self.B = mx.zeros((r, d_out))
         self.M = None
+        self.ste = ste
         if mask_frac > 0:
             rng = np.random.RandomState(seed)
             self.M = mx.array(rng.rand(d_out) < mask_frac)
 
+    @staticmethod
+    def _tern(w):
+        a = mx.mean(mx.abs(w), axis=0, keepdims=True) + 1e-8
+        return a * mx.clip(mx.round(w / a), -1, 1)
+
     def out(self, x):
-        b = self.B.astype(mx.float16)
+        a, b = self.A.astype(mx.float16), self.B.astype(mx.float16)
+        if self.ste:
+            # родная тернарность: квант в forward, градиент в латент через STE (как ствол)
+            a = a + mx.stop_gradient(self._tern(a) - a)
+            b = b + mx.stop_gradient(self._tern(b) - b)
         if self.M is not None:
             b = b * self.M.astype(mx.float16)
-        return (x @ self.A.astype(mx.float16)) @ b
+        return (x @ a) @ b
 
 def _delta_sum(x, mods):
     s = None
@@ -183,7 +193,7 @@ def load_trunk():
     mx.eval(model.parameters())
     return model, step, tag
 
-def mk_deltas(layers, r, mask_frac=0.0, seed=0, d_ff=7168, dim=2560):
+def mk_deltas(layers, r, mask_frac=0.0, seed=0, ste=False, d_ff=7168, dim=2560):
     out = {}
     for z in layers:
         out[z] = {}
@@ -194,7 +204,7 @@ def mk_deltas(layers, r, mask_frac=0.0, seed=0, d_ff=7168, dim=2560):
             # (hash() НЕ использовать — рандомизирован между процессами)
             mi = {"gate": 0, "up": 1, "down": 2}[m]
             s = (seed * 1_000_003 + z * 1_000_033 + mi * 10_007) % (2**31)
-            out[z][m] = [Delta(d_in, d_out, r, mask_frac, s)]
+            out[z][m] = [Delta(d_in, d_out, r, mask_frac, s, ste)]
     return out
 
 def delta_params(deltas):
@@ -338,7 +348,7 @@ def capacity_run(tok, model, a, layers):
     ce0 = float(lm_loss(model, hx))
     print(f"корпус {a.corpus}: всего {len(docs)} док, обучаем на K={a.k}, отложено {a.holdout} "
           f"({int(hx.size)} ток); CE базы на отложенном: {ce0:.4f}", flush=True)
-    deltas = mk_deltas(layers, a.rank, mask_frac=a.mask, seed=a.seed)
+    deltas = mk_deltas(layers, a.rank, mask_frac=a.mask, seed=a.seed, ste=a.ste)
     import mlx.optimizers as optim
     group = nn.Module(); group.d = deltas
     loss_g = mx.value_and_grad(lambda g, x: lm_loss(model, x, g.d))
@@ -360,6 +370,19 @@ def capacity_run(tok, model, a, layers):
     ce1 = float(lm_loss(model, hx, deltas))
     print(f"ИТОГ K={a.k}: CE базы {ce0:.4f} -> CE с дельтой {ce1:.4f}, "
           f"выигрыш {ce0-ce1:+.4f} нат ({100*(ce0-ce1)/ce0:+.1f}%)", flush=True)
+    if a.ternary:
+        for mm in deltas.values():
+            for mods in mm.values():
+                for d in mods:
+                    for name in ("A", "B"):
+                        w = getattr(d, name)
+                        alpha = mx.mean(mx.abs(w), axis=0, keepdims=True)
+                        wq = alpha * mx.clip(mx.round(w / alpha), -1, 1)
+                        setattr(d, name, wq.astype(mx.float16))
+        mx.eval(group.parameters())
+        ce2 = float(lm_loss(model, hx, deltas))
+        print(f"ТЕРНАРНО: CE с дельтой {ce2:.4f}, выигрыш {ce0-ce2:+.4f} нат "
+              f"({100*(ce0-ce2)/ce0:+.1f}%), деградация vs fp16: {ce2-ce1:+.4f} нат", flush=True)
 
 def synthesize(tok, model, paths):
     """Конвейер многодоменного ответа: домен А -> домен Б -> синтез на чистом стволе.
@@ -400,6 +423,8 @@ def main():
     ap.add_argument("--corpus", default=f"{BASE}/data/store/ru_wiki_clean.jsonl", help="capacity: jsonl {text|raw}")
     ap.add_argument("--k", type=int, default=100, help="capacity: число документов в обучении")
     ap.add_argument("--holdout", type=int, default=20, help="capacity: число отложенных документов")
+    ap.add_argument("--ternary", action="store_true", help="capacity: после замера квантовать дельту в 1.58 бит")
+    ap.add_argument("--ste", action="store_true", help="bake/capacity: родная тернарность дельты через STE")
     ap.add_argument("--mask", type=float, default=0.0, help="доля выходных каналов на матрицу (0 = без маски)")
     ap.add_argument("--seed", type=int, default=1, help="сид маски: разные дельты = разные подпространства")
     ap.add_argument("--probes", default="417", choices=["417", "902", "all"],
@@ -420,7 +445,7 @@ def main():
         ids = tok.encode(doc).ids + [1]
         x = mx.array([ids])
         print(f"документ: {len(ids)} токенов", flush=True)
-        deltas = mk_deltas(layers, a.rank, mask_frac=a.mask, seed=a.seed)
+        deltas = mk_deltas(layers, a.rank, mask_frac=a.mask, seed=a.seed, ste=a.ste)
         if a.mask > 0:
             tot = int(sum(int(d.M.sum()) for mm in deltas.values() for mods in mm.values() for d in mods))
             print(f"маски каналов: frac={a.mask}, seed={a.seed}, активных каналов суммарно {tot}", flush=True)
