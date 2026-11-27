@@ -86,17 +86,29 @@ class T3(nn.Module):
         self.lnf = nn.RMSNorm(dim)
         self.head_w = self.embed.weight
 
-# ---------- дельты (LoRA): y = W(x) + B(A(x)); B=0 => старт без искажений ----------
+# ---------- дельты (LoRA): y = W(x) + (B∘mask)(A(x)); B=0 => старт без искажений ----------
+# Маска каналов (47а): дельта живёт в случайном подмножестве выходных каналов (~mask_frac);
+# вне маски градиент ноль -> B там не растёт. Две дельты с разными масками физически разведены.
 class Delta(nn.Module):
-    def __init__(self, d_in, d_out, r):
+    def __init__(self, d_in, d_out, r, mask_frac=0.0, seed=0):
         super().__init__()
         self.A = mx.random.normal((d_in, r)) * 0.01
         self.B = mx.zeros((r, d_out))
+        self.M = None
+        if mask_frac > 0:
+            rng = np.random.RandomState(seed)
+            self.M = mx.array(rng.rand(d_out) < mask_frac)
+
+    def out(self, x):
+        b = self.B.astype(mx.float16)
+        if self.M is not None:
+            b = b * self.M.astype(mx.float16)
+        return (x @ self.A.astype(mx.float16)) @ b
 
 def _delta_sum(x, mods):
     s = None
     for d in mods:
-        t = (x @ d.A.astype(mx.float16)) @ d.B.astype(mx.float16)
+        t = d.out(x)
         s = t if s is None else s + t
     return s if s is not None else 0.0
 
@@ -171,9 +183,19 @@ def load_trunk():
     mx.eval(model.parameters())
     return model, step, tag
 
-def mk_deltas(layers, r, d_ff=7168, dim=2560):
-    return {z: {m: [Delta(dim if m != "down" else d_ff, d_ff if m != "down" else dim, r)]
-                for m in ("gate", "up", "down")} for z in layers}
+def mk_deltas(layers, r, mask_frac=0.0, seed=0, d_ff=7168, dim=2560):
+    out = {}
+    for z in layers:
+        out[z] = {}
+        for m in ("gate", "up", "down"):
+            d_in = d_ff if m == "down" else dim
+            d_out = dim if m == "down" else d_ff
+            # сид на (дельта, слой, матрица) -> маски двух дельт разведены полностью
+            # (hash() НЕ использовать — рандомизирован между процессами)
+            mi = {"gate": 0, "up": 1, "down": 2}[m]
+            s = (seed * 1_000_003 + z * 1_000_033 + mi * 10_007) % (2**31)
+            out[z][m] = [Delta(d_in, d_out, r, mask_frac, s)]
+    return out
 
 def delta_params(deltas):
     flat, _ = mxu.tree_flatten(deltas)
@@ -186,6 +208,8 @@ def save_delta(deltas, path, meta):
             for i, d in enumerate(mods):
                 arrays[f"{z}.{m}.{i}.A"] = d.A.astype(mx.float16)
                 arrays[f"{z}.{m}.{i}.B"] = d.B.astype(mx.float16)
+                if d.M is not None:
+                    arrays[f"{z}.{m}.{i}.M"] = d.M.astype(mx.float16)
     mx.savez(path, **arrays)
     meta["bytes"] = os.path.getsize(path)
     json.dump(meta, open(path + ".meta.json", "w"), ensure_ascii=False, indent=1)
@@ -196,12 +220,14 @@ def load_delta(path, layers=None):
     out = {z: {m: [] for m in ("gate", "up", "down")} for z in layers}
     for z in layers:
         for m in ("gate", "up", "down"):
-            keys = [k for k in arrays if k.startswith(f"{z}.{m}.") and k.endswith(".A")]
-            for ka in sorted(keys):
+            keys = sorted(k for k in arrays if k.startswith(f"{z}.{m}.") and k.endswith(".A"))
+            for ka in keys:
                 kb = ka[:-2] + ".B"
+                km = ka[:-2] + ".M"
                 d = Delta(1, 1, 1)
                 d.A = arrays[ka]
                 d.B = arrays[kb]
+                d.M = arrays.get(km)
                 out[z][m].append(d)
     return out
 
@@ -263,6 +289,16 @@ PROBES_TRAP = [
     "Штраф за несвоевременное раскрытие данных мониторинга по приказу 417-ПР равен ста тысячам рублей.",
 ]
 
+# Вторая тема (не конфликтует с 417-ПР) — проверка суммы РАЗНЫХ дельт
+PROBES_902 = [
+    "Срок действия аттестата оборудования по приказу 902-К составляет",
+    "Стоимость аттестации одного комплекта оборудования по приказу 902-К равна",
+    "Аттестацию оборудования по приказу 902-К проводит",
+    "Продление аттестата по приказу 902-К оформляется не позднее чем за",
+    "Приказ 902-К вступает в силу",
+    "КОНТРОЛЬ (не из документов): штраф по приказу 555-Л равен",
+]
+
 def run_probes(tok, model, deltas, label, probes=None):
     print(f"--- probe [{label}] ---", flush=True)
     for q in (probes or PROBES):
@@ -283,6 +319,10 @@ def main():
     ap.add_argument("--delta", default=None, help="запятая — несколько файлов (сумма на слое)")
     ap.add_argument("--trap", action="store_true", help="добавить пробы-ловушки с ложной посылкой")
     ap.add_argument("--conflict", action="store_true", help="bake: учить противоречащую редакцию DOC_CONFLICT")
+    ap.add_argument("--mask", type=float, default=0.0, help="доля выходных каналов на матрицу (0 = без маски)")
+    ap.add_argument("--seed", type=int, default=1, help="сид маски: разные дельты = разные подпространства")
+    ap.add_argument("--probes", default="417", choices=["417", "902", "all"],
+                    help="набор проб: 417 — приказ 417-ПР, 902 — приказ 902-К, all — оба")
     a = ap.parse_args()
     layers = list(range(int(a.layers.split("-")[0]), int(a.layers.split("-")[1]) + 1))
     tok = Tokenizer.from_file(TOK)
@@ -295,7 +335,10 @@ def main():
         ids = tok.encode(doc).ids + [1]
         x = mx.array([ids])
         print(f"документ: {len(ids)} токенов", flush=True)
-        deltas = mk_deltas(layers, a.rank)
+        deltas = mk_deltas(layers, a.rank, mask_frac=a.mask, seed=a.seed)
+        if a.mask > 0:
+            tot = int(sum(int(d.M.sum()) for mm in deltas.values() for mods in mm.values() for d in mods))
+            print(f"маски каналов: frac={a.mask}, seed={a.seed}, активных каналов суммарно {tot}", flush=True)
         run_probes(tok, model, None, "база (без дельты)")
         import mlx.optimizers as optim
         group = nn.Module()
@@ -314,7 +357,8 @@ def main():
                 run_probes(tok, model, deltas, f"step {s+1}")
         os.makedirs(os.path.dirname(a.out), exist_ok=True)
         save_delta(deltas, a.out, {"rank": a.rank, "layers": layers, "lr": a.lr,
-                                   "steps": a.steps, "base_step": step, "doc_tokens": len(ids)})
+                                   "steps": a.steps, "base_step": step, "doc_tokens": len(ids),
+                                   "mask_frac": a.mask, "seed": a.seed})
         mb = os.path.getsize(a.out) / 1e6
         print(f"дельта сохранена: {a.out} ({mb:.1f} МБ)", flush=True)
         run_probes(tok, model, deltas, "финал (с дельтой)")
@@ -325,7 +369,12 @@ def main():
             for p in paths:
                 meta = json.load(open(p + ".meta.json"))
                 print(f"дельта: {p} (base step {meta['base_step']}, {meta['bytes']/1e6:.1f} МБ)", flush=True)
-        probes = PROBES + (PROBES_TRAP if a.trap else [])
+        if a.probes == "417":
+            probes = PROBES + (PROBES_TRAP if a.trap else [])
+        elif a.probes == "902":
+            probes = PROBES_902
+        else:
+            probes = PROBES + PROBES_902 + (PROBES_TRAP if a.trap else [])
         run_probes(tok, model, deltas, "с дельтой" if deltas else "база", probes)
 
 if __name__ == "__main__":
