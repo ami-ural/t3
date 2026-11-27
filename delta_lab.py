@@ -4,7 +4,7 @@
 # Режимы:
 #   bake  — обучить дельту на документе (створ не тронут, градиент только в A/B)
 #   probe — greedy-ответы на вопросы фактов с дельтой и без
-import argparse, json, math, os, time
+import argparse, json, math, os, random, time
 import numpy as np
 import mlx.core as mx
 import mlx.nn as nn
@@ -307,9 +307,87 @@ def run_probes(tok, model, deltas, label, probes=None):
         ans = tok.decode(out[len(ids):]).strip().replace("\n", " ")
         print(f"  {q[:52]:54s} -> {ans[:80]}", flush=True)
 
+# Шаблон синтеза: сборник разборов -> общий вывод на чистом стводе (без дельт)
+SYNTH_PROMPT = """Ниже приведены разборы двух приказов.
+
+[Разбор приказа 417-ПР]
+{D1}
+
+[Разбор приказа 902-К]
+{D2}
+
+Задача: сравни оба приказа по срокам и размерам платежей и сделай общий вывод."""
+
+def capacity_run(tok, model, a, layers):
+    """Замер ёмкости дельты: K документов -> bake -> CE на отложенных с дельтой и без.
+    Кривая 'выигрыш на отложенном = f(K)': точка насыщения = ёмкость домена."""
+    docs = []
+    with open(a.corpus, encoding="utf-8") as f:
+        for line in f:
+            d = json.loads(line)
+            t = d.get("text") or d.get("raw") or ""
+            if len(t) > 200:
+                docs.append(t)
+    rng = random.Random(a.seed)
+    rng.shuffle(docs)
+    train, holdout = docs[:a.k], docs[a.k:a.k + a.holdout]
+    hold_ids = []
+    for t in holdout:
+        hold_ids += tok.encode(t[:2400]).ids + [1]
+    hx = mx.array([hold_ids[: (len(hold_ids) // 1024) * 1024 or 1024][:1024]])
+    ce0 = float(lm_loss(model, hx))
+    print(f"корпус {a.corpus}: всего {len(docs)} док, обучаем на K={a.k}, отложено {a.holdout} "
+          f"({int(hx.size)} ток); CE базы на отложенном: {ce0:.4f}", flush=True)
+    deltas = mk_deltas(layers, a.rank, mask_frac=a.mask, seed=a.seed)
+    import mlx.optimizers as optim
+    group = nn.Module(); group.d = deltas
+    loss_g = mx.value_and_grad(lambda g, x: lm_loss(model, x, g.d))
+    opt = optim.Adam(learning_rate=a.lr, betas=(0.9, 0.95))
+    opt.init(group.parameters())
+    train_ids = []
+    for t in train:
+        train_ids += tok.encode(t[:2400]).ids + [1]
+    W = min(1024, len(train_ids))
+    t0 = time.time()
+    for s in range(a.steps):
+        off = rng.randrange(0, max(1, len(train_ids) - W))
+        x = mx.array([train_ids[off:off + W]])
+        L, g = loss_g(group, x)
+        opt.update(group, g)
+        mx.eval(group.parameters(), L)
+        if (s + 1) % 50 == 0:
+            print(f"  step {s+1}/{a.steps}: train CE {float(L):.4f} ({time.time()-t0:.0f}s)", flush=True)
+    ce1 = float(lm_loss(model, hx, deltas))
+    print(f"ИТОГ K={a.k}: CE базы {ce0:.4f} -> CE с дельтой {ce1:.4f}, "
+          f"выигрыш {ce0-ce1:+.4f} нат ({100*(ce0-ce1)/ce0:+.1f}%)", flush=True)
+
+def synthesize(tok, model, paths):
+    """Конвейер многодоменного ответа: домен А -> домен Б -> синтез на чистом стволе.
+    Дельты НЕ суммируются: каждая активна только на своём проходе."""
+    digests = []
+    for p, probe_set in zip(paths, (PROBES, PROBES_902)):
+        deltas = load_delta(p)
+        meta = json.load(open(p + ".meta.json"))
+        print(f"--- проход [{os.path.basename(p)}, base step {meta['base_step']}] ---", flush=True)
+        lines = []
+        for q in probe_set[:4]:
+            ids = tok.encode(q).ids
+            out = gen(model, ids, deltas, n=28)
+            ans = tok.decode(out[len(ids):]).strip().replace("\n", " ")
+            lines.append(f"{q.strip()} {ans}")
+            print(f"  {q[:52]:54s} -> {ans[:84]}", flush=True)
+        digests.append("\n".join(lines))
+        del deltas
+    prompt = SYNTH_PROMPT.replace("{D1}", digests[0]).replace("{D2}", digests[1])
+    print("--- синтез (чистый створ, без дельт) ---", flush=True)
+    print(f"  вопрос: {prompt.splitlines()[-1]}", flush=True)
+    ids = tok.encode(prompt).ids
+    out = gen(model, ids, None, n=48)
+    print(f"  ответ:  {tok.decode(out[len(ids):]).strip()[:400]}", flush=True)
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["bake", "probe"])
+    ap.add_argument("mode", choices=["bake", "probe", "synthesize", "capacity"])
     ap.add_argument("--doc", default=None, help="файл документа (default: встроенный)")
     ap.add_argument("--steps", type=int, default=200)
     ap.add_argument("--rank", type=int, default=16)
@@ -319,6 +397,9 @@ def main():
     ap.add_argument("--delta", default=None, help="запятая — несколько файлов (сумма на слое)")
     ap.add_argument("--trap", action="store_true", help="добавить пробы-ловушки с ложной посылкой")
     ap.add_argument("--conflict", action="store_true", help="bake: учить противоречащую редакцию DOC_CONFLICT")
+    ap.add_argument("--corpus", default=f"{BASE}/data/store/ru_wiki_clean.jsonl", help="capacity: jsonl {text|raw}")
+    ap.add_argument("--k", type=int, default=100, help="capacity: число документов в обучении")
+    ap.add_argument("--holdout", type=int, default=20, help="capacity: число отложенных документов")
     ap.add_argument("--mask", type=float, default=0.0, help="доля выходных каналов на матрицу (0 = без маски)")
     ap.add_argument("--seed", type=int, default=1, help="сид маски: разные дельты = разные подпространства")
     ap.add_argument("--probes", default="417", choices=["417", "902", "all"],
@@ -328,6 +409,10 @@ def main():
     tok = Tokenizer.from_file(TOK)
     model, step, tag = load_trunk()
     print(f"створ: {tag} step {step}; дельты на слоях {layers[0]}..{layers[-1]}, ранг {a.rank}", flush=True)
+
+    if a.mode == "capacity":
+        capacity_run(tok, model, a, layers)
+        return
 
     if a.mode == "bake":
         doc = open(a.doc, encoding="utf-8").read() if a.doc else \
@@ -369,6 +454,11 @@ def main():
             for p in paths:
                 meta = json.load(open(p + ".meta.json"))
                 print(f"дельта: {p} (base step {meta['base_step']}, {meta['bytes']/1e6:.1f} МБ)", flush=True)
+        if a.mode == "synthesize":
+            paths = [p for p in (a.delta or "").split(",") if p]
+            assert len(paths) == 2, "synthesize: нужно ровно 2 дельты через запятую"
+            synthesize(tok, model, paths)
+            return
         if a.probes == "417":
             probes = PROBES + (PROBES_TRAP if a.trap else [])
         elif a.probes == "902":
