@@ -17,28 +17,29 @@ FETCH, FETCH_E, MEMORY, MEMORY_E, SEP = 3, 4, 5, 6, 7
 def enc(s): return tok.encode(s, add_special_tokens=False).ids
 STATE = "[ст: тип=факт; опора=диск; риск=сред] "
 
-REF = re.compile(r"ref\s+nd=&quot;(\d+)&quot;")
+REF = re.compile(r"ref\s+nd=&quot;(\d+)&quot;")            # в сыром XML (экранировано)
+REF_PLACE = re.compile(r"\[норма\s+(\d+):")                  # плейсхолдер после text_of
 RE_FACT = re.compile(r"(стать[яеёий]\s+\d+|\d+\s*г\.|№\s*\d+|пункт|процент|размер|срок)")
 def text_of(path):
     raw = open(path, encoding="utf-8", errors="ignore").read()
     m = re.search(r"<textIPS>(.*?)</textIPS>", raw, re.S)
     t = html.unescape(m.group(1) if m else raw)
+    # ref-разметку НЕ резать как тег: превратить в плейсхолдер с ID и меткой
+    t = re.sub(r"<ref\s+nd=[\"'](\d+)[\"']>(.*?)</ref>", r"[норма \1: \2]", t, flags=re.S)
     t = re.sub(r"<[^>]+>", " ", t)
     return re.sub(r"[ \t]+", " ", t).strip()
 
-def fact_sentence(t, with_ref=False):
+def ref_sentence(t):
+    """предложение с плейсхолдером [норма ID: метка] внутри"""
     for s in re.split(r"(?<=[.!?])\s+", t):
         s = s.strip()
-        if 60 < len(s) < 320 and RE_FACT.search(s):
-            if with_ref and not REF.search(html.escape(s)):
-                continue
+        if 60 < len(s) < 340 and REF_PLACE.search(s) and RE_FACT.search(s):
             return s
     return None
 
 def clean_q(s):
-    s = html.escape(s)
-    s = REF.sub("[ норма из другого акта ]", s)
-    return html.unescape(re.sub(r"\s+", " ", s)).strip()
+    s = re.sub(r"\[норма\s+\d+:[^\]]*\]", "[ норма из другого акта ]", s)
+    return re.sub(r"\s+", " ", s).strip()
 
 files = sorted(glob.glob(f"{SRC}/*.xml"))[:LIMIT]
 print(f"сканирую {len(files)} актов...", flush=True)
@@ -63,16 +64,20 @@ for i, f in enumerate(files):
         ta = text_of(f)
     except Exception:
         continue
-    sent_a = fact_sentence(html.escape(ta), with_ref=True)
+    sent_a = ref_sentence(ta)
     if not sent_a: continue
-    sent_a_clean = clean_q(html.escape(sent_a))
+    sent_a_clean = clean_q(sent_a)
     if len(sent_a_clean) < 40: continue
     for bid in refs:
         try:
             tb = text_of(f"{SRC}/{bid}.xml")
         except Exception:
             continue
-        sent_b = fact_sentence(tb)
+        sent_b = None
+        for s in re.split(r"(?<=[.!?])\s+", tb):
+            s = s.strip()
+            if 60 < len(s) < 320 and RE_FACT.search(s):
+                sent_b = s; break
         if not sent_b: continue
         # даты для provenance-строк
         ya = re.search(r"(19|20)\d{2}", ta); yb = re.search(r"(19|20)\d{2}", tb)
