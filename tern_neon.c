@@ -77,3 +77,59 @@ int tern_mm(const uint16_t* x, const int8_t* codes, const uint16_t* alpha,
     for (int t = 0; t < nt; ++t) pthread_join(th[t], NULL);
     return 0;
 }
+
+// ---- Я-0.2: SDOT-путь (int8 активации x int8 тернарные веса) ----
+// y[m,n] = alpha[n] * xscale[m] * sum_k xi8[m,k] * codes[n,k]  — vdotq_s32: 4 MAC за инструкцию
+typedef struct {
+    const int8_t* x;        // [M,K] int8
+    const int8_t* codes;    // [N,K] int8 {-1,0,1}
+    const uint16_t* alpha;  // [N] fp16
+    const float* xscale;    // [M] fp32
+    uint16_t* y;            // [M,N] fp16
+    int M, K, N, n0, n1;
+} job_i8_t;
+
+static void* tern_i8_worker(void* arg) {
+    job_i8_t* j = (job_i8_t*)arg;
+    const int K16 = j->K / 16;
+    for (int n = j->n0; n < j->n1; ++n) {
+        const int8_t* crow = j->codes + (size_t)n * j->K;
+        for (int m = 0; m < j->M; ++m) {
+            const int8_t* xrow = j->x + (size_t)m * j->K;
+            const int8_t* c = crow;
+            int32x4_t acc = vdupq_n_s32(0);
+            for (int k16 = 0; k16 < K16; ++k16) {
+                int8x16_t a = vld1q_s8(xrow);
+                int8x16_t b = vld1q_s8(c);
+                acc = vdotq_s32(acc, a, b);
+                xrow += 16; c += 16;
+            }
+            int sum = vaddvq_s32(acc);
+            for (int k = K16 * 16; k < j->K; ++k) {   // хвост
+                sum += (int)(*xrow++) * (int)(*c++);
+            }
+            float av = (float)*(const __fp16*)(j->alpha + n);
+            ((__fp16*)j->y)[(size_t)m * j->N + n] = (__fp16)((float)sum * av / j->xscale[m]);  // xi8 уже в масштабе xs
+        }
+    }
+    return NULL;
+}
+
+int tern_mm_i8(const int8_t* x, const int8_t* codes, const uint16_t* alpha,
+               const float* xscale, uint16_t* y, int M, int K, int N, int nthreads) {
+    if (nthreads < 1) nthreads = 1;
+    pthread_t th[64];
+    job_i8_t jobs[64];
+    int per = (N + nthreads - 1) / nthreads;
+    int nt = 0;
+    for (int t = 0; t < nthreads && t < 64; ++t) {
+        int n0 = t * per, n1 = n0 + per;
+        if (n0 >= N) break;
+        if (n1 > N) n1 = N;
+        jobs[nt] = (job_i8_t){x, codes, alpha, xscale, y, M, K, N, n0, n1};
+        pthread_create(&th[nt], NULL, tern_i8_worker, &jobs[nt]);
+        nt++;
+    }
+    for (int t = 0; t < nt; ++t) pthread_join(th[t], NULL);
+    return 0;
+}
