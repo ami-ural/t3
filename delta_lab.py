@@ -15,7 +15,8 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 CKPT = f"{BASE}/checkpoints/t3_v2"
 TOK = f"{BASE}/tokenizers/bpe_117k/tokenizer.json"
 
-# ---------- модель (тождественна train_t3.py; луп выключен — passes=1) ----------
+# ---------- модель (тождественна train_t3.py; луп: passes=1 в обучении, ×3 — флагом --loop3) ----------
+LOOP = {"passes": 1, "z0": 8, "z1": 30}   # боевой инференс: слои 8–30 ×3 — печка обязана совпадать
 class T3Linear(nn.Module):
     def __init__(self, d_in, d_out):
         super().__init__()
@@ -149,9 +150,14 @@ def block_fwd_delta(b, x, dz):
 
 def t3_fwd(model, ids, deltas=None):
     h = model.embed(ids)
+    ps, z0, z1 = LOOP["passes"], LOOP["z0"], LOOP["z1"]
     for i, b in enumerate(model.blocks):
         dz = deltas.get(i) if deltas else None
-        h = block_fwd_delta(b, h, dz) if dz else b(h)
+        f = (lambda x: block_fwd_delta(b, x, dz)) if dz else b
+        h = f(h)
+        if ps > 1 and z0 <= i < z1:
+            for _ in range(ps - 1):
+                h = f(h)
     return model.lnf(h)
 
 def lm_loss(model, ids, deltas=None):
@@ -212,33 +218,71 @@ def delta_params(deltas):
     flat, _ = mxu.tree_flatten(deltas)
     return [p for _, p in flat]
 
-def save_delta(deltas, path, meta):
+def _pack_tern(w):
+    """(d_in, d_out) -> alpha fp16 (1,d_out), коды {-1,0,+1}->0/1/2, 4 веса на байт."""
+    w32 = np.asarray(w.astype(mx.float32))
+    alpha = np.maximum(np.abs(w32).mean(axis=0, keepdims=True), 1e-8).astype(np.float16)
+    q = (np.clip(np.round(w32 / alpha.astype(np.float32)), -1, 1).astype(np.int8) + 1).ravel()
+    pad = (-q.size) % 4
+    qf = np.pad(q, (0, pad)).reshape(-1, 4)
+    packed = (qf[:, 0] | (qf[:, 1] << 2) | (qf[:, 2] << 4) | (qf[:, 3] << 6)).astype(np.uint8)
+    return alpha, packed, list(w.shape)
+
+def _unpack_tern(alpha, packed, shape):
+    q = np.empty((packed.size, 4), dtype=np.int8)
+    for i in range(4):
+        q[:, i] = (packed >> (2 * i)) & 3
+    q = q.reshape(-1)[: int(np.prod(shape))].reshape(shape).astype(np.float32) - 1
+    return mx.array(q * np.asarray(alpha, dtype=np.float32))
+
+def save_delta(deltas, path, meta, pack=False):
     arrays = {}
     for z, mm in deltas.items():
         for m, mods in mm.items():
             for i, d in enumerate(mods):
-                arrays[f"{z}.{m}.{i}.A"] = d.A.astype(mx.float16)
-                arrays[f"{z}.{m}.{i}.B"] = d.B.astype(mx.float16)
+                if pack:
+                    a32 = d.A if d.ste else d._tern(d.A)   # STE-дельта уже тернарная по сути; не-STE — проецируем
+                    b32 = d.B if d.ste else d._tern(d.B)
+                    al_a, pk_a, sh_a = _pack_tern(a32)
+                    al_b, pk_b, sh_b = _pack_tern(b32)
+                    for tag, al, pk, sh in (("A", al_a, pk_a, sh_a), ("B", al_b, pk_b, sh_b)):
+                        arrays[f"{z}.{m}.{i}.{tag}.alpha"] = mx.array(al)
+                        arrays[f"{z}.{m}.{i}.{tag}.pk"] = mx.array(pk)
+                        arrays[f"{z}.{m}.{i}.{tag}.shape"] = mx.array(np.array(sh, dtype=np.int32))
+                else:
+                    arrays[f"{z}.{m}.{i}.A"] = d.A.astype(mx.float16)
+                    arrays[f"{z}.{m}.{i}.B"] = d.B.astype(mx.float16)
                 if d.M is not None:
                     arrays[f"{z}.{m}.{i}.M"] = d.M.astype(mx.float16)
     mx.savez(path, **arrays)
     meta["bytes"] = os.path.getsize(path)
+    meta["packed"] = bool(pack)
     json.dump(meta, open(path + ".meta.json", "w"), ensure_ascii=False, indent=1)
 
 def load_delta(path, layers=None):
     arrays = dict(mx.load(path).items())
     layers = layers or sorted({int(k.split(".")[0]) for k in arrays})
     out = {z: {m: [] for m in ("gate", "up", "down")} for z in layers}
+    packed_mode = any(k.endswith(".pk") for k in arrays)
     for z in layers:
         for m in ("gate", "up", "down"):
-            keys = sorted(k for k in arrays if k.startswith(f"{z}.{m}.") and k.endswith(".A"))
-            for ka in keys:
-                kb = ka[:-2] + ".B"
-                km = ka[:-2] + ".M"
+            idxs = sorted({int(k.split(".")[2]) for k in arrays
+                           if k.startswith(f"{z}.{m}.") })
+            for i in idxs:
                 d = Delta(1, 1, 1)
-                d.A = arrays[ka]
-                d.B = arrays[kb]
-                d.M = arrays.get(km)
+                if packed_mode:
+                    sh_a = [int(v) for v in np.asarray(arrays[f"{z}.{m}.{i}.A.shape"])]
+                    sh_b = [int(v) for v in np.asarray(arrays[f"{z}.{m}.{i}.B.shape"])]
+                    d.A = _unpack_tern(arrays[f"{z}.{m}.{i}.A.alpha"],
+                                       np.asarray(arrays[f"{z}.{m}.{i}.A.pk"], dtype=np.uint8), sh_a)
+                    d.B = _unpack_tern(arrays[f"{z}.{m}.{i}.B.alpha"],
+                                       np.asarray(arrays[f"{z}.{m}.{i}.B.pk"], dtype=np.uint8), sh_b)
+                else:
+                    d.A = arrays[f"{z}.{m}.{i}.A"]
+                    d.B = arrays[f"{z}.{m}.{i}.B"]
+                km = f"{z}.{m}.{i}.M"
+                if km in arrays:
+                    d.M = arrays[km]
                 out[z][m].append(d)
     return out
 
@@ -430,9 +474,14 @@ def main():
     ap.add_argument("--desc", default=None, help="bake: описание домена для карточки")
     ap.add_argument("--mask", type=float, default=0.0, help="доля выходных каналов на матрицу (0 = без маски)")
     ap.add_argument("--seed", type=int, default=1, help="сид маски: разные дельты = разные подпространства")
+    ap.add_argument("--loop3", action="store_true", help="луп слоёв 8–30 ×3 (печка = боевой инференс)")
+    ap.add_argument("--pack", action="store_true", help="bake: сохранить дельту в тернарной упаковке (2 бита/вес)")
     ap.add_argument("--probes", default="417", choices=["417", "902", "all"],
                     help="набор проб: 417 — приказ 417-ПР, 902 — приказ 902-К, all — оба")
     a = ap.parse_args()
+    if a.loop3:
+        LOOP.update(passes=3)
+        print("луп: слои 8–30 ×3 (режим боевого инференса)", flush=True)
     layers = list(range(int(a.layers.split("-")[0]), int(a.layers.split("-")[1]) + 1))
     tok = Tokenizer.from_file(TOK)
     model, step, tag = load_trunk()
@@ -471,7 +520,8 @@ def main():
         os.makedirs(os.path.dirname(a.out), exist_ok=True)
         save_delta(deltas, a.out, {"rank": a.rank, "layers": layers, "lr": a.lr,
                                    "steps": a.steps, "base_step": step, "doc_tokens": len(ids),
-                                   "mask_frac": a.mask, "seed": a.seed})
+                                   "mask_frac": a.mask, "seed": a.seed, "ste": bool(a.ste),
+                                   "loop3": bool(a.loop3)}, pack=a.pack)
         mb = os.path.getsize(a.out) / 1e6
         print(f"дельта сохранена: {a.out} ({mb:.1f} МБ)", flush=True)
         if a.domain:

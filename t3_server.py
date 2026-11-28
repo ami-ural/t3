@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+# t3_server.py — сервер ядра Т-3 :8377 (первый класс мозг каркаса, ам. агентского слоя).
+# Модель грузится один раз; конвейер: генерация -> <|fetch|> -> домен -> swap ->
+# ответ с provenance. v1: пересчёт полного forward на токен (KV-кэш — v2).
+#   POST /answer  {"question": "..."}            -> {"answer","provenance","sec"}
+#   GET  /health                                 -> {"ok","step","domains"}
+#   POST /domain  {"name": "..."} / {"unload": true}
+import json, os, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import mlx.core as mx
+from tokenizers import Tokenizer
+import delta_lab as dl
+import domains as dm
+
+PORT = 8377
+STATE = {"model": None, "step": None, "tok": None, "registry": {}, "lock": threading.Lock()}
+
+def init():
+    dl.LOOP.update(passes=3)   # боевой режим: слои 8–30 ×3 (печка совпадает)
+    STATE["tok"] = Tokenizer.from_file(dl.TOK)
+    STATE["model"], STATE["step"], tag = dl.load_trunk()
+    STATE["registry"] = dm.load()
+    print(f"[server] створ step {STATE['step']}, доменов {len(STATE['registry'])}, луп ×3", flush=True)
+
+def answer(question, guided=True, max_tok=200):
+    model, tok = STATE["model"], STATE["tok"]
+    ids = tok.encode(question).ids
+    deltas, active, provenance, out, i = None, None, [], [], 0
+    if guided:  # пре-фетч: домен ищем ДО генерации, дельта активна с первого токена
+        hits = dm.search(STATE["registry"], question, topk=1)
+        if hits:
+            did, score, dpath = hits[0]
+            with STATE["lock"]:
+                deltas = dl.load_delta(f"{dl.BASE}/{dpath}")
+            active = did
+            provenance.append({"query": question, "domain": did, "score": round(score, 2), "guided": True})
+    while i < max_tok:
+        lg = dl._logits_last(model, mx.array([ids + out]), deltas)
+        t = int(mx.argmax(lg, axis=-1)[0])
+        if t == dl_FETCH:
+            q = []
+            while len(q) < 64:
+                lg = dl._logits_last(model, mx.array([ids + out + [dl_FETCH] + q]), deltas)
+                qt = int(mx.argmax(lg, axis=-1)[0])
+                if qt == dl_FETCH_END:
+                    break
+                q.append(qt)
+            query = tok.decode(q).strip()
+            hits = dm.search(STATE["registry"], query, topk=1)
+            if hits:
+                did, score, dpath = hits[0]
+                if active != did:
+                    with STATE["lock"]:
+                        deltas = dl.load_delta(f"{dl.BASE}/{dpath}")  # swap: сумм нет
+                    active = did
+                provenance.append({"query": query, "domain": did, "score": round(score, 2)})
+            continue
+        if t == dl_EOS:
+            break
+        out.append(t)
+        i += 1
+    return tok.decode(out).strip(), provenance
+
+dl_FETCH, dl_FETCH_END, dl_EOS = 3, 4, 1
+
+class H(BaseHTTPRequestHandler):
+    def _send(self, code, obj):
+        b = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        if self.path == "/health":
+            self._send(200, {"ok": True, "step": STATE["step"], "domains": len(STATE["registry"])})
+        else:
+            self._send(404, {"error": "unknown"})
+
+    def do_POST(self):
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        except Exception:
+            return self._send(400, {"error": "bad json"})
+        if self.path == "/answer":
+            q = (body.get("question") or "").strip()
+            if not q:
+                return self._send(400, {"error": "empty question"})
+            t0 = time.time()
+            ans, prov = answer(q, guided=body.get("guided", True), max_tok=int(body.get("max_tok", 200)))
+            self._send(200, {"answer": ans, "provenance": prov, "sec": round(time.time() - t0, 1)})
+        elif self.path == "/domain":
+            if body.get("unload"):
+                self._send(200, {"ok": True, "note": "v1: выгрузка автоматическая после ответа"})
+            else:
+                STATE["registry"] = dm.load()
+                name = body.get("name", "")
+                hit = STATE["registry"].get(name)
+                self._send(200, {"ok": bool(hit), "card": hit})
+        else:
+            self._send(404, {"error": "unknown"})
+
+    def log_message(self, *a):
+        pass
+
+if __name__ == "__main__":
+    init()
+    srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
+    print(f"[server] :{PORT} слушает", flush=True)
+    srv.serve_forever()
