@@ -475,6 +475,8 @@ def main():
     ap.add_argument("--mask", type=float, default=0.0, help="доля выходных каналов на матрицу (0 = без маски)")
     ap.add_argument("--seed", type=int, default=1, help="сид маски: разные дельты = разные подпространства")
     ap.add_argument("--loop3", action="store_true", help="луп слоёв 8–30 ×3 (печка = боевой инференс)")
+    ap.add_argument("--maxratio", type=float, default=0.0,
+                    help="норм-предохранитель: ||h_delta - h_base||/||h_base|| <= R (0 = выкл); лечит пережарку")
     ap.add_argument("--pack", action="store_true", help="bake: сохранить дельту в тернарной упаковке (2 бита/вес)")
     ap.add_argument("--probes", default="417", choices=["417", "902", "all"],
                     help="набор проб: 417 — приказ 417-ПР, 902 — приказ 902-К, all — оба")
@@ -517,6 +519,21 @@ def main():
             L, g = loss_g(group, x)
             opt.update(group, g)
             mx.eval(group.parameters(), L)
+            if a.maxratio > 0 and (s + 1) % 10 == 0:
+                # норм-предохранитель: отношение возмущения выхода к чистому; проецируем B
+                h0 = t3_fwd(model, x)
+                h1 = t3_fwd(model, x, deltas)
+                num = float(mx.sqrt(mx.sum((h1 - h0) ** 2)))
+                den = float(mx.sqrt(mx.sum(h0 ** 2))) + 1e-8
+                ratio = num / den
+                if ratio > a.maxratio:
+                    k = a.maxratio / ratio
+                    for mm in deltas.values():
+                        for mods in mm.values():
+                            for d in mods:
+                                d.B = d.B * k
+                    mx.eval(group.parameters())
+                    print(f"  [norm-guard] step {s+1}: ratio {ratio:.3f} > {a.maxratio} -> B ×{k:.3f}", flush=True)
             if (s + 1) % 25 == 0:
                 print(f"  step {s+1}: loss {float(L):.4f} ({time.time()-t0:.0f}s)", flush=True)
             if (s + 1) % 100 == 0:

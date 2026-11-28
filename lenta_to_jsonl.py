@@ -3,7 +3,7 @@
 # Дата берётся из URL (/news/2013/01/15/...), заголовок сливается с текстом.
 import csv, gzip, json, re, sys
 
-SRC = "/Users/roman/проекты/t3/data/ingest_inbox/lenta-ru-news.csv.gz"
+SRC = "/Users/roman/проекты/t3/data/ingest_errors/lenta-ru-news.csv.gz"
 OUT = "/Users/roman/проекты/t3/data/ingest_inbox/lenta_events.jsonl"
 DATE = re.compile(r"/news/(\d{4})/(\d{2})/(\d{2})/")
 

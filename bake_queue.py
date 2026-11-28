@@ -38,8 +38,8 @@ def main():
     t0 = time.time()
     cmd = [PY, f"{BASE}/delta_lab.py", "bake", "--doc", tmp, "--steps", str(a.steps),
            "--rank", "16", "--lr", "1e-3", "--layers", "15-28",
-           "--ste", "--loop3", "--pack", "--domain", a.domain,
-           "--desc", a.desc or a.domain, "--out", out]
+           "--ste", "--loop3", "--pack", "--maxratio", "0.15",
+           "--domain", a.domain, "--desc", a.desc or a.domain, "--out", out]
     r = subprocess.run(cmd, capture_output=True, text=True)
     tail = [l for l in (r.stdout + r.stderr).splitlines() if l.strip()][-8:]
     print("\n".join(tail), flush=True)
