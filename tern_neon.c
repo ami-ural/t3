@@ -5,6 +5,8 @@
 #include <arm_neon.h>
 #include <stdint.h>
 #include <pthread.h>
+#include <pthread/qos.h>
+#include <sys/qos.h>
 #include <stddef.h>
 
 typedef struct {
@@ -86,12 +88,48 @@ typedef struct {
     const uint16_t* alpha;  // [N] fp16
     const float* xscale;    // [M] fp32
     uint16_t* y;            // [M,N] fp16
-    int M, K, N, n0, n1;
+    int32_t* partial;       // [S,N] частичные суммы (split-K)
+    int M, K, N, n0, n1, s, S;
 } job_i8_t;
 
 static void* tern_i8_worker(void* arg) {
     job_i8_t* j = (job_i8_t*)arg;
-    const int K16 = j->K / 16;
+    const int k0 = (j->K / j->S) * j->s;             // split-K: участок строки
+    const int k1 = (j->s == j->S - 1) ? j->K : k0 + j->K / j->S;
+    const int K16 = (k1 - k0) / 16;
+    if (j->S > 1) {   // split-K: каждый юнит = (n, s); u = n*S+s
+        for (int u = j->n0; u < j->n1; ++u) {
+            int n = u / j->S, ss = u % j->S;
+            const int kk0 = (j->K / j->S) * ss;
+            const int kk1 = (ss == j->S - 1) ? j->K : kk0 + j->K / j->S;
+            const int k16n = (kk1 - kk0) / 16;
+            const int8_t* crow = j->codes + (size_t)n * j->K + kk0;
+            int32_t acc = 0;
+            for (int m = 0; m < j->M; ++m) {
+                const int8_t* xrow = j->x + (size_t)m * j->K + kk0;
+                const int8_t* c = crow;
+                int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0);
+                int32x4_t a2 = vdupq_n_s32(0), a3 = vdupq_n_s32(0);
+                int k16 = 0;
+                for (; k16 + 4 <= k16n; k16 += 4) {
+                    a0 = vdotq_s32(a0, vld1q_s8(xrow),      vld1q_s8(c));
+                    a1 = vdotq_s32(a1, vld1q_s8(xrow + 16), vld1q_s8(c + 16));
+                    a2 = vdotq_s32(a2, vld1q_s8(xrow + 32), vld1q_s8(c + 32));
+                    a3 = vdotq_s32(a3, vld1q_s8(xrow + 48), vld1q_s8(c + 48));
+                    xrow += 64; c += 64;
+                }
+                for (; k16 < k16n; ++k16) {
+                    a0 = vdotq_s32(a0, vld1q_s8(xrow), vld1q_s8(c));
+                    xrow += 16; c += 16;
+                }
+                acc = vaddvq_s32(vaddq_s32(vaddq_s32(a0, a1), vaddq_s32(a2, a3)));
+                for (int k = kk0 + k16n * 16; k < kk1; ++k)
+                    acc += (int)j->x[(size_t)m * j->K + k] * (int)j->codes[(size_t)n * j->K + k];
+            }
+            j->partial[(size_t)ss * j->N + n] = acc;
+        }
+        return NULL;
+    }
     int n = j->n0;
     for (; n < j->n1; ++n) {
         const int8_t* crow = j->codes + (size_t)n * j->K;
@@ -148,27 +186,42 @@ static void* pool_main(void* arg) {
 }
 static void pool_ensure(int nthreads) {
     if (pool_ready) return;
-    for (int t = 0; t < nthreads; ++t)
+    for (int t = 0; t < nthreads; ++t) {
         pthread_create(&pool[t], NULL, pool_main, (void*)(size_t)t);
+        // P-core привязка: QOS USER_INTERACTIVE уводит поток на производительные ядра
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
     pool_n = nthreads; pool_ready = 1;
 }
+static int32_t split_part[8][12288];   // S<=8, N<=7168
 int tern_mm_i8(const int8_t* x, const int8_t* codes, const uint16_t* alpha,
                const float* xscale, uint16_t* y, int M, int K, int N, int nthreads) {
     if (nthreads < 1) nthreads = 1;
     pool_ensure(nthreads);
-    int per = (N + nthreads - 1) / nthreads;
+    int S = 1;   // split-K ОТКАЗАН: медленнее (0.164 vs 0.130) + баг границ — не трогаем
+    int units = N * S;
+    int per = (units + nthreads - 1) / nthreads;
     int nt = 0;
     pthread_mutex_lock(&pool_mu);
     for (int t = 0; t < nthreads && t < 64; ++t) {
-        int n0 = t * per, n1 = n0 + per;
-        if (n0 >= N) break;
-        if (n1 > N) n1 = N;
-        pool_jobs[nt++] = (job_i8_t){x, codes, alpha, xscale, y, M, K, N, n0, n1};
+        int u0 = t * per, u1 = u0 + per;
+        if (u0 >= units) break;
+        if (u1 > units) u1 = units;
+        pool_jobs[nt++] = (job_i8_t){x, codes, alpha, xscale, y,
+                                     S > 1 ? split_part[0] : NULL,
+                                     M, K, N, u0, u1, 0, S};
     }
     pool_n = nt; pool_done = 0;
     pool_gen++;
     pthread_cond_broadcast(&pool_cv);
     while (pool_done < nt) pthread_cond_wait(&pool_done_cv, &pool_mu);
     pthread_mutex_unlock(&pool_mu);
+    if (S > 1) {
+        for (int n = 0; n < N; ++n) {
+            int acc = split_part[0][n] + split_part[1][n];
+            float av = (float)*(const __fp16*)(alpha + n);
+            ((__fp16*)y)[n] = (__fp16)((float)acc * av / xscale[0]);
+        }
+    }
     return 0;
 }

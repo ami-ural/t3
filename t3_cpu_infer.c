@@ -14,7 +14,7 @@
 #include <stdio.h>
 #include <stdio.h>
 
-#define MAXTHREADS 16
+#define MAXTHREADS 6
 
 typedef struct {
     int dim, heads, kv, layers, dff, vocab, maxc, hd;
