@@ -34,6 +34,20 @@ def answer(question, guided=True, max_tok=200):
                 deltas = dl.load_delta(f"{dl.BASE}/{dpath}")
             active = did
             provenance.append({"query": question, "domain": did, "score": round(score, 2), "guided": True})
+            # ДУЭТ: точный факт — fetch по канону домена (стор), инъекция чанка с provenance
+            card = STATE["registry"].get(did) or {}
+            store = card.get("store")
+            if store:
+                try:
+                    import store_search
+                    ch = store_search.search(f"{dl.BASE}/{store}", question, topk=1)
+                    if ch:
+                        inj = tok.encode(f"\n\n[источник {ch[0]['cid']}]: {ch[0]['raw']}\n\nОтвет: ").ids
+                        ids = ids + inj
+                        provenance.append({"fetch": ch[0]["cid"], "score": ch[0]["score"],
+                                           "prov": ch[0]["prov"], "store": store})
+                except Exception as e:
+                    provenance.append({"fetch_error": str(e)[:100]})
     while i < max_tok:
         lg = dl._logits_last(model, mx.array([ids + out]), deltas)
         t = int(mx.argmax(lg, axis=-1)[0])
