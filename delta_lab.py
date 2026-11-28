@@ -23,9 +23,13 @@ class T3Linear(nn.Module):
         self.latent = mx.random.normal((d_in, d_out)) * math.sqrt(2.0 / d_in)
     def __call__(self, x):
         w = self.latent.astype(mx.float16)
+        if QUANT_SKIP:                       # сервинг из export_ternary: веса уже {-α,0,+α}
+            return x @ w
         a = mx.mean(mx.abs(w), axis=0, keepdims=True)
         w_q = a * mx.clip(mx.round(w / a), -1, 1)
         return x @ (w + mx.stop_gradient(w_q - w))
+
+QUANT_SKIP = False
 
 class RoPE:
     def __init__(self, dim, base=10000.0):
@@ -169,6 +173,27 @@ def lm_loss(model, ids, deltas=None):
 
 # ---------- инфраструктура ----------
 def load_trunk():
+    # Сервинг-артефакт: тернарный экспорт (веса уже {-α,0,+α}, fp16). Если есть — грузим его.
+    global QUANT_SKIP
+    exp = f"{CKPT}/ternary_export.npz"
+    if os.path.exists(exp):
+        model = T3()
+        mx.eval(model.parameters())
+        arrays = dict(mx.load(exp).items())
+        wlist = [(k[2:].replace("|", "."), v) for k, v in arrays.items() if k.startswith("w|")]
+        # CK-обёртка в путях чекпоинта -> плоские имена модульного дерева
+        fixed = []
+        for p, v in wlist:
+            parts = p.split(".")
+            if len(parts) == 5 and parts[0] == "blocks" and parts[2] == "b":
+                p = ".".join(parts[:2] + parts[3:])
+            fixed.append((p, v))
+        model.load_weights(fixed)
+        mx.eval(model.parameters())
+        QUANT_SKIP = True
+        m = json.load(open(exp + ".meta.json"))
+        print(f"створ: ТЕРНАРНЫЙ ЭКСПОРТ step {m['step']} ({m['gb']} ГБ, квантование no-op)", flush=True)
+        return model, m["step"], "ternary_export"
     cands = []
     for tag in ("resume_a", "resume_b"):
         mp = f"{CKPT}/{tag}.meta.json"

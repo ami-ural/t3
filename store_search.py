@@ -24,6 +24,25 @@ def load(store):
     _cache[store] = (z["postings"], z["doc_off"], z["lens"], z["df"], terms, meta)
     return _cache[store]
 
+def _meta_offsets(meta):
+    """doc_id -> байтовое смещение строки в chunks.meta.jsonl; кэш в meta_off.npy."""
+    cache = meta + ".off.npy"
+    if os.path.exists(cache):
+        return np.load(cache)
+    offs = np.zeros(40_000_000, dtype=np.int64)
+    n = 0
+    with open(meta, "rb") as f:
+        pos = 0
+        for line in f:
+            offs[n] = pos
+            pos += len(line)
+            n += 1
+            if n >= len(offs):
+                offs = np.concatenate([offs, np.zeros(len(offs), dtype=np.int64)])
+    offs = offs[:n]
+    np.save(cache, offs)
+    return offs
+
 def search(store, query, topk=1):
     postings, doc_off, lens, df, terms, meta = load(store)
     N = len(lens)
@@ -40,17 +59,17 @@ def search(store, query, topk=1):
         for d in np.unique(docs):
             tf = int((docs == d).sum())
             scores[d] += idf * tf * 2.2 / (tf + 1.2 * (1 - 0.75 + 0.75 * lens[d] / avg))
-    top = np.argsort(-scores)[:topk]
+    top = [int(t) for t in np.argsort(-scores)[:topk] if scores[t] > 0]
+    if not top:
+        return []
+    offs = _meta_offsets(meta)
     out = []
-    with open(meta, encoding="utf-8") as f:
-        need = {int(t) for t in top if scores[t] > 0}
-        for i, line in enumerate(f):
-            if i in need:
-                r = json.loads(line)
-                out.append({"cid": r.get("cid"), "raw": r.get("raw", "")[:1500],
-                            "prov": r.get("prov", {}), "score": round(float(scores[i]), 3)})
-            if len(out) == len(need):
-                break
+    with open(meta, "rb") as f:
+        for d in top:
+            f.seek(int(offs[d]))
+            r = json.loads(f.readline().decode("utf-8", errors="replace"))
+            out.append({"cid": r.get("cid"), "raw": r.get("raw", "")[:1500],
+                        "prov": r.get("prov", {}), "score": round(float(scores[d]), 3)})
     out.sort(key=lambda x: -x["score"])
     return out
 
