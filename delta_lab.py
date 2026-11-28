@@ -27,7 +27,8 @@ class T3Linear(nn.Module):
             return x @ w
         a = mx.mean(mx.abs(w), axis=0, keepdims=True)
         w_q = a * mx.clip(mx.round(w / a), -1, 1)
-        return x @ (w + mx.stop_gradient(w_q - w))
+        w_used = (w + mx.stop_gradient(w_q - w)).astype(mx.float16)  # каст до матмула (латент fp32 иначе промоутит)
+        return x @ w_used
 
 QUANT_SKIP = False
 

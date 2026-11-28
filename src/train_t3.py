@@ -26,6 +26,7 @@ p.add_argument("--steps", type=int, default=None)
 p.add_argument("--resume", action="store_true")
 p.add_argument("--ckpt-every", type=int, default=50)
 p.add_argument("--compile", action="store_true", help="mx.compile loss (update-паттерн, как Т-мини)")
+p.add_argument("--latent-bf16", action="store_true", help="латенты bf16 вместо fp32 (проба: -6 ГБ RAM)")
 p.add_argument("--lisa-freeze", type=float, default=0.0,
                help="LISA: доля слоёв с пропуском dW на шаге (ротация; 0=выкл; compile игнорируется)")
 p.add_argument("--muon", action="store_true", help="Muon на 2D-латентах блоков (embed/head/norms — AdamW)")
@@ -34,7 +35,9 @@ p.add_argument("--cautious", action="store_true", help="Cautious Muon: маск�
 p.add_argument("--spectral-alpha", type=float, default=0.0, help="дробная степень спектра Muon (0=чистый Muon; 0.25=спектрально-демпфированный)")
 p.add_argument("--softq", action="store_true", help="CAT-Q-проекция: обучаемый per-channel порог + мягкая тернаризация (без STE)")
 p.add_argument("--softq-beta", type=float, default=4.0, help="крутизна мягкой тернаризации (tanh)")
+LD = {"bf16": False}
 a = p.parse_args()
+LD["bf16"] = bool(a.latent_bf16)
 cfg = json.load(open(a.config))
 SOFTQ_BETA = a.softq_beta
 TANH_BETA = math.tanh(a.softq_beta)
@@ -93,7 +96,7 @@ class T3Linear(nn.Module):
             lam = _qlambda()
             if lam < 1.0:
                 w_q = (1.0 - lam) * w + lam * w_q              # annealing
-            w_used = w + mx.stop_gradient(w_q - w)              # STE
+            w_used = (w + mx.stop_gradient(w_q - w)).astype(mx.float16)  # каст ДО матмула: латент(fp32) иначе промоутит в fp32-GEMM
         return x @ w_used
 
 class StuckMeter:
