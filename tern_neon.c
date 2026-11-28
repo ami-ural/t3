@@ -101,7 +101,7 @@ static void* tern_i8_worker(void* arg) {
             int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
             int32x4_t acc2 = vdupq_n_s32(0), acc3 = vdupq_n_s32(0);
             int k16 = 0;
-            for (; k16 + 4 <= K16; k16 += 4) {   // unroll x4 — x8 проигрывает (спилы регистров)
+            for (; k16 + 4 <= K16; k16 += 4) {   // unroll x4 + prefetch вперёд на 256 Б
                 acc0 = vdotq_s32(acc0, vld1q_s8(xrow),      vld1q_s8(c));
                 acc1 = vdotq_s32(acc1, vld1q_s8(xrow + 16), vld1q_s8(c + 16));
                 acc2 = vdotq_s32(acc2, vld1q_s8(xrow + 32), vld1q_s8(c + 32));
