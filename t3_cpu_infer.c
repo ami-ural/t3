@@ -8,6 +8,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <fcntl.h>
+#include <unistd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -55,14 +56,49 @@ int t3_init(const char* path) {
     uint8_t* b = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
     if (b == MAP_FAILED) return -2;
     uint8_t magic[8]; memcpy(magic, b, 8);
-    if (memcmp(magic, "T3CPUB01", 8)) return -3;
+    int packed2 = !memcmp(magic, "T3CPUB03", 8);
+    if (!packed2 && memcmp(magic, "T3CPUB01", 8)) return -3;
     uint32_t* H = (uint32_t*)(b + 8);
     M.dim = H[1]; M.heads = H[2]; M.kv = H[3]; M.layers = H[4]; M.dff = H[5]; M.vocab = H[6]; M.maxc = H[7];
     M.hd = M.dim / M.heads;
-    M.base = b;
-    uint8_t* p = b + 8 + 8 * 4;   // 8s magic + u32 version + 7 x u32
     const int D = M.dim, FF = M.dff, HD = M.hd;
     M.N[0] = (M.heads + 2 * M.kv) * HD; M.N[1] = D; M.N[2] = FF; M.N[3] = FF; M.N[4] = D;
+    if (!packed2) {
+        M.base = b;
+    } else {
+        // T3CPUB03: 2 бит/вес -> распаковка в RAM в layout T3CPUB01
+        size_t body = 40;  // заголовок
+        for (int i = 0; i < M.layers; ++i)
+            for (int m = 0; m < 5; ++m) {
+                int K = (m == 4) ? FF : D;
+                body += (size_t)M.N[m] * K + (size_t)M.N[m] * 2;
+            }
+        body += (size_t)M.layers * D * 4 + (size_t)M.vocab * D * 2
+              + (size_t)M.maxc * (HD / 2) * 8 + D * 2;
+        uint8_t* ram = malloc(body);
+        if (!ram) return -4;
+        const uint8_t* s = b + 40;
+        uint8_t* p2 = ram + 40;   // заголовок сохраняем — общий парсер ждёт layout T3CPUB01
+        memcpy(ram, b, 40);
+        for (int i = 0; i < M.layers; ++i) {
+            for (int m = 0; m < 5; ++m) {
+                int K = (m == 4) ? FF : D;
+                const uint8_t* pk = s; s += (size_t)M.N[m] * K / 4;
+                int8_t* codes = (int8_t*)p2; p2 += (size_t)M.N[m] * K;
+                for (int n = 0; n < M.N[m]; ++n)
+                    for (int k = 0; k < K; ++k)
+                        codes[(size_t)n * K + k] = (int8_t)((pk[(size_t)n * (K / 4) + k / 4] >> (2 * (k & 3))) & 3) - 1;
+                memcpy(p2, s, (size_t)M.N[m] * 2); s += (size_t)M.N[m] * 2; p2 += (size_t)M.N[m] * 2;
+            }
+            memcpy(p2, s, D * 4); s += D * 4; p2 += D * 4;   // ln1+ln2
+        }
+        memcpy(p2, s, body - (size_t)(p2 - ram));            // embed + rope + lnf
+        munmap((void*)b, st.st_size);
+        close(fd);
+        b = ram;
+        M.base = ram;
+    }
+    uint8_t* p = b + 8 + 8 * 4;   // 8s magic + u32 version + 7 x u32
     for (int i = 0; i < M.layers; ++i) {
         for (int m = 0; m < 5; ++m) {
             size_t cn = (size_t)M.N[m] * D * (m == 4 ? FF / D : 1); // down: [D, FF] codes [N=D,K=FF]

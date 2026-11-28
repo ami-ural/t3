@@ -59,16 +59,16 @@ class T3Engine:
     # --- капсулы (виртуальные слои): swap = указатель в ядре ---
     def swap(self, delta_npz=None, layers=range(15, 29)):
         """delta_npz: путь к .npz дельте домена (None = выгрузка).
+        Кэш: deltas/<имя>.bin используется если свежее .npz (печка теперь печёт .bin сразу).
         Mid-generation swap делает ре-префилл: KV под капсулой пересчитывается
         (в C-кэше нет частичной инвалидации слоёв 15+, как у KVSession.swap MLX)."""
         if delta_npz is None:
             LIB.t3_capsule_unload(); self.active_domain = None
             return
-        tmp = tempfile.NamedTemporaryFile(suffix=".bin", delete=False)
-        tmp.close()
-        ec.main(delta_npz, tmp.name, layers=layers)
-        rc = LIB.t3_capsule_load(tmp.name.encode())
-        os.unlink(tmp.name)
+        cap = os.path.splitext(delta_npz)[0] + ".bin"
+        if not (os.path.exists(cap) and os.path.getmtime(cap) >= os.path.getmtime(delta_npz)):
+            ec.main(delta_npz, cap, layers=layers)
+        rc = LIB.t3_capsule_load(cap.encode())
         assert rc == 0, f"t3_capsule_load -> {rc}"
         self.active_domain = os.path.basename(delta_npz)
         if len(self._ids) > 1:          # ре-префилл под новой капсулой

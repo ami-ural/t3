@@ -48,6 +48,9 @@ def main():
         sys.exit(1)
     mb = os.path.getsize(out) / 1e6
     print(f"печка {time.time()-t0:.0f}с, файл {mb:.1f} МБ", flush=True)
+    cap = f"{BASE}/deltas/{a.domain}.bin"
+    subprocess.run([PY, f"{BASE}/export_capsule.py", out, cap], capture_output=True, text=True)
+    print(f"капсула рантайма: {cap}", flush=True)
     if not a.skip_gate:
         g = subprocess.run([PY, f"{BASE}/delta_gate.py", "--delta", out, "--apply"],
                            capture_output=True, text=True)
