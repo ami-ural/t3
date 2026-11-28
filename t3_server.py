@@ -24,7 +24,7 @@ def init():
 
 def answer(question, guided=True, max_tok=200):
     model, tok = STATE["model"], STATE["tok"]
-    ids = tok.encode(question).ids
+    ids0 = tok.encode(question).ids
     deltas, active, provenance, out, i = None, None, [], [], 0
     if guided:  # пре-фетч: домен ищем ДО генерации, дельта активна с первого токена
         hits = dm.search(STATE["registry"], question, topk=1)
@@ -43,36 +43,42 @@ def answer(question, guided=True, max_tok=200):
                     ch = store_search.search(f"{dl.BASE}/{store}", question, topk=1)
                     if ch:
                         inj = tok.encode(f"\n\n[источник {ch[0]['cid']}]: {ch[0]['raw']}\n\nОтвет: ").ids
-                        ids = ids + inj
+                        ids0 = ids0 + inj
                         provenance.append({"fetch": ch[0]["cid"], "score": ch[0]["score"],
                                            "prov": ch[0]["prov"], "store": store})
                 except Exception as e:
                     provenance.append({"fetch_error": str(e)[:100]})
+    # генерация через KV-сессию (инкрементальный декодинг; swap при mid-generation fetch)
+    sess = dl.KVSession(model, deltas)
+    h = sess.prefill(mx.array([ids0]))
+    lg = (h[:, -1] @ mx.transpose(model.head_w)).astype(mx.float32)
     while i < max_tok:
-        lg = dl._logits_last(model, mx.array([ids + out]), deltas)
         t = int(mx.argmax(lg, axis=-1)[0])
         if t == dl_FETCH:
             q = []
+            lg2 = sess.step(dl_FETCH)   # прогон fetch-токена; дальше запрос собираем с подачей обратно
             while len(q) < 64:
-                lg = dl._logits_last(model, mx.array([ids + out + [dl_FETCH] + q]), deltas)
-                qt = int(mx.argmax(lg, axis=-1)[0])
+                qt = int(mx.argmax(lg2, axis=-1)[0])
                 if qt == dl_FETCH_END:
                     break
                 q.append(qt)
+                lg2 = sess.step(qt)
             query = tok.decode(q).strip()
             hits = dm.search(STATE["registry"], query, topk=1)
             if hits:
                 did, score, dpath = hits[0]
                 if active != did:
                     with STATE["lock"]:
-                        deltas = dl.load_delta(f"{dl.BASE}/{dpath}")  # swap: сумм нет
+                        sess.swap(dl.load_delta(f"{dl.BASE}/{dpath}"))
                     active = did
                 provenance.append({"query": query, "domain": did, "score": round(score, 2)})
+            lg = lg2   # продолжаем с состояния после запроса
             continue
         if t == dl_EOS:
             break
         out.append(t)
         i += 1
+        lg = sess.step(t)
     return tok.decode(out).strip(), provenance
 
 dl_FETCH, dl_FETCH_END, dl_EOS = 3, 4, 1

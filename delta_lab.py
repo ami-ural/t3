@@ -164,6 +164,142 @@ def t3_fwd(model, ids, deltas=None):
                 h = f(h)
     return model.lnf(h)
 
+# ---------- KV-кэш v2: инкрементальный декодинг ----------
+# Луп развёрнут в план применений (физ. слой, проход); каждое применение — свой кэш K/V.
+# Swap домена: применения слоёв 0..14 переживают (дельта живёт в 15–28), 15+ инвалидируются.
+def _rope_cs(pos, T, half=64):
+    """Косинус/синус RoPE для позиций pos..pos+T. Считается ВНЕ компилированного шага."""
+    inv = (1.0 / 10000.0) ** (mx.arange(half) / half)
+    ang = mx.arange(pos, pos + T)[:, None] * inv[None, :]
+    return mx.cos(ang)[None, :, None, :], mx.sin(ang)[None, :, None, :]
+
+def _rope_apply(x, cs):
+    cos, sin = cs
+    half = x.shape[-1] // 2
+    x1, x2 = x[..., :half], x[..., half:]
+    return mx.concatenate([x1 * cos - x2 * sin, x1 * sin + x2 * cos], axis=-1)
+
+def _dout(x, d):
+    b = d.B.astype(mx.float16)
+    if d.M is not None:
+        b = b * d.M.astype(mx.float16)
+    return (x @ d.A.astype(mx.float16)) @ b
+
+def _block_pure(b, x, kv_in, cs, dz):
+    """Функциональный вариант: kv_in (K,V) или None -> (out, new_kv). Для mx.compile."""
+    T = x.shape[1]
+    h = b.ln1(x)
+    qkv = b.qkv(h).reshape(1, T, -1, b.head_dim)
+    q = qkv[:, :, : b.heads]
+    k = qkv[:, :, b.heads: b.heads + b.kv_heads]
+    v = qkv[:, :, b.heads + b.kv_heads:]
+    q, k = _rope_apply(q, cs), _rope_apply(k, cs)
+    if kv_in is not None:
+        k = mx.concatenate([kv_in[0], k], axis=1)
+        v = mx.concatenate([kv_in[1], v], axis=1)
+    kk = mx.repeat(k, b.heads // b.kv_heads, axis=2)
+    vv = mx.repeat(v, b.heads // b.kv_heads, axis=2)
+    if T == 1:
+        att = mx.fast.scaled_dot_product_attention(q.transpose(0, 2, 1, 3), kk.transpose(0, 2, 1, 3),
+                                                   vv.transpose(0, 2, 1, 3), scale=b.head_dim ** -0.5)
+    else:
+        att = mx.fast.scaled_dot_product_attention(q.transpose(0, 2, 1, 3), kk.transpose(0, 2, 1, 3),
+                                                   vv.transpose(0, 2, 1, 3),
+                                                   scale=b.head_dim ** -0.5, mask="causal")
+    att = att.transpose(0, 2, 1, 3).reshape(1, T, -1)
+    x = x + b.proj(att)
+    h2 = b.ln2(x).astype(mx.float16)
+    g = b.gate(h2) + (_dout(h2, dz["gate"]) if dz else 0.0)
+    u = b.up(h2) + (_dout(h2, dz["up"]) if dz else 0.0)
+    act = nn.silu(g) * u
+    d = b.down(act) + (_dout(act, dz["down"]) if dz else 0.0)
+    return x + d, (k, v)
+
+class KVSession:
+    def __init__(self, model, deltas=None, compile_step=False):
+        self.m = model
+        self.plan = []
+        ps, z0, z1 = LOOP["passes"], LOOP["z0"], LOOP["z1"]
+        for i in range(len(model.blocks)):
+            for p in range(ps if (ps > 1 and z0 <= i < z1) else 1):
+                self.plan.append((i, p))
+        self.cache = {}
+        self.deltas = deltas
+        self.T = 0
+        self._step_c = None
+        self.compile_step = compile_step   # shapeless-компиляция: ЗАБЛОКИРОВАНА партиционером (см. журнал 28.11)
+
+    def _dz(self, phys):
+        dzs = (self.deltas or {}).get(phys)
+        return {m: dzs[m][0] for m in ("gate", "up", "down")} if dzs else None
+
+    def _block(self, b, x, key, cs):
+        out, kv = _block_pure(b, x, self.cache.get(key), cs, self._dz(key[0]))
+        self.cache[key] = kv
+        return out
+
+    def prefill(self, ids):
+        x = self.m.embed(ids)
+        cs = _rope_cs(0, int(ids.shape[1]))
+        for key in self.plan:
+            x = self._block(self.m.blocks[key[0]], x, key, cs)
+        self.T = int(ids.shape[1])
+        return self.m.lnf(x)
+
+    def _step_fn(self, token, cs, *cache_list):
+        """Компилируемый декод-шаг: токен + RoPE-таблица + плоские кэши -> (логиты, новые кэши)."""
+        x = self.m.embed(token)
+        new_cache = []
+        for j, key in enumerate(self.plan):
+            x, kv = _block_pure(self.m.blocks[key[0]], x, (cache_list[2 * j], cache_list[2 * j + 1]),
+                                cs, self._dz(key[0]))
+            new_cache += [kv[0], kv[1]]
+        lg = (self.m.lnf(x)[:, -1] @ mx.transpose(self.m.head_w)).astype(mx.float32)
+        return lg, *new_cache
+
+    def step(self, token):
+        if not self.compile_step:
+            x = self.m.embed(mx.array([[token]]))
+            cs = _rope_cs(self.T, 1)
+            for key in self.plan:
+                x = self._block(self.m.blocks[key[0]], x, key, cs)
+            self.T += 1
+            h = self.m.lnf(x)
+            return (h[:, -1] @ mx.transpose(self.m.head_w)).astype(mx.float32)
+        if self._step_c is None:
+            self._step_c = mx.compile(self._step_fn, shapeless=True)
+        cs = _rope_cs(self.T, 1)
+        flat = []
+        for key in self.plan:
+            kv = self.cache.get(key)
+            flat += [kv[0], kv[1]]
+        res = self._step_c(mx.array([[token]]), cs, *flat)
+        lg, new_flat = res[0], res[1:]
+        for j, key in enumerate(self.plan):
+            self.cache[key] = (new_flat[2 * j], new_flat[2 * j + 1])
+        self.T += 1
+        return lg
+
+    def swap(self, deltas):
+        """Смена домена: кэши слоёв 0..14 переживают, 15+ инвалидируются;
+        компилированный шаг пересобирается (дельта — в замыкании трассы)."""
+        self.deltas = deltas
+        self.cache = {k: v for k, v in self.cache.items() if k[0] < 15}
+        self._step_c = None
+
+def gen_kv(model, prompt_ids, deltas=None, n=48, eos=1):
+    s = KVSession(model, deltas)
+    h = s.prefill(mx.array([prompt_ids]))
+    lg = (h[:, -1] @ mx.transpose(model.head_w)).astype(mx.float32)
+    out = []
+    for _ in range(n):
+        nxt = int(mx.argmax(lg, axis=-1)[0])
+        if nxt == eos:
+            break
+        out.append(nxt)
+        lg = s.step(nxt)
+    return out
+
 def lm_loss(model, ids, deltas=None):
     h = t3_fwd(model, ids, deltas)
     lg = (h[:, :-1] @ mx.transpose(model.head_w)).astype(mx.float32)

@@ -73,7 +73,10 @@ class T3Linear(nn.Module):
     def __init__(self, d_in, d_out, softq=False):
         super().__init__()
         s = math.sqrt(2.0 / d_in)
-        self.latent = mx.random.normal((d_in, d_out)) * s
+        lat = mx.random.normal((d_in, d_out)) * s
+        if LD.get("bf16"):                    # проба: латенты bf16 (память -6 ГБ; риск — шум границ)
+            lat = lat.astype(mx.bfloat16)
+        self.latent = lat
         self.softq = softq
         if softq:
             # обучаемый per-output-channel масштаб, инициализирован как mean|w|
