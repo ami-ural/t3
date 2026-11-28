@@ -36,6 +36,13 @@ typedef struct {
 } t3_t;
 static t3_t M;
 
+typedef struct { const int8_t* A; const uint16_t* Aal; const int8_t* B; const uint16_t* Bal; } cap_t;
+static cap_t CAP[64][3];
+static int cap_on = 0;
+static void cap_apply(const cap_t*, const uint16_t*, int, int, uint16_t*);
+int t3_capsule_load(const char*);
+void t3_capsule_unload(void);
+
 static int tern_i8_1row(const uint16_t* xrow, const int8_t* codes, const uint16_t* alpha,
                         int K, int N, uint16_t* y, int nthreads);
 static void head_logits(const uint16_t* x, float* logits, int nthreads);
@@ -212,12 +219,18 @@ static void apply_app(int app, int pos) {
     PROF(5, rmsnorm(M.x, M.ln[1][L], D, M.hbuf));
     PROF(6, ternmm1(M.hbuf, M.codes[2][L], M.alpha[2][L], D, FF, M.g));
     PROF(7, ternmm1(M.hbuf, M.codes[3][L], M.alpha[3][L], D, FF, M.u));
+    if (cap_on && L >= 15 && L < 29) {
+        cap_apply(&CAP[L][0], M.hbuf, D, FF, M.g);
+        cap_apply(&CAP[L][1], M.hbuf, D, FF, M.u);
+    }
     for (int i = 0; i < FF; ++i) {
         float gv = (float)*(const __fp16*)(M.g + i);
         float sv = gv / (1.0f + expf(-gv));
         ((__fp16*)M.act)[i] = (__fp16)(sv * (float)*(const __fp16*)(M.u + i));
     }
     ternmm1(M.act, M.codes[4][L], M.alpha[4][L], FF, D, M.hbuf);
+    if (cap_on && L >= 15 && L < 29)
+        cap_apply(&CAP[L][2], M.act, FF, D, M.hbuf);
     for (int i = 0; i < D; ++i) ((__fp16*)M.x)[i] = (__fp16)((float)*(const __fp16*)(M.x + i) + (float)*(const __fp16*)(M.hbuf + i));
 }
 
@@ -277,4 +290,56 @@ static void head_logits(const uint16_t* x, float* logits, int nthreads) {
         pthread_create(&th[nt], NULL, head_worker, &jobs[nt]); nt++;
     }
     for (int t = 0; t < nt; ++t) pthread_join(th[t], NULL);
+}
+
+// ---- Капсулы доменов (п.81): y += B(A(x)), ранг 16, swap = смена указателя ----
+static uint8_t* cap_base = NULL;
+
+int t3_capsule_load(const char* path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st; fstat(fd, &st);
+    uint8_t* b = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    if (b == MAP_FAILED) return -2;
+    char magic[8]; memcpy(magic, b, 8);
+    if (memcmp(magic, "T3CAP01", 7)) return -3;
+    uint32_t* H = (uint32_t*)(b + 8);
+    int rank = H[0], nl = H[1];
+    uint8_t* p = b + 16;
+    for (int e = 0; e < nl; ++e) {
+        int z = 15 + e;
+        for (int m = 0; m < 3; ++m) {
+            int K = (m == 2) ? M.dff : M.dim;
+            int N = (m == 2) ? M.dim : M.dff;
+            CAP[z][m].A = (const int8_t*)p;          p += (size_t)rank * K;
+            CAP[z][m].Aal = (const uint16_t*)p;      p += (size_t)rank * 2;
+            CAP[z][m].B = (const int8_t*)p;          p += (size_t)rank * N;
+            CAP[z][m].Bal = (const uint16_t*)p;      p += (size_t)N * 2;
+        }
+    }
+    if (cap_base) munmap(cap_base, 1);   // предыдущая (размер не храним — leak намеренный в v1)
+    cap_base = b; cap_on = 1;
+    return 0;
+}
+void t3_capsule_unload(void) { cap_on = 0; }
+
+// delta для одной матрицы: yout[n] += (B(A(x)))[n]; xin fp16 [K], K/N под матрицу
+static int16_t zf[64];
+static void cap_apply(const cap_t* cm, const uint16_t* xin, int K, int N, uint16_t* yout) {
+    const int r = 16;
+    float sc = quant_row(xin, K, xq);                 // xq — общий статический буфер ядра
+    for (int j = 0; j < r; ++j) {
+        const int8_t* arow = cm->A + (size_t)j * K;
+        int s = 0;
+        for (int k = 0; k < K; ++k) s += xq[k] * arow[k];
+        zf[j] = (int16_t)((float)s * (float)*(const __fp16*)(cm->Aal + j) / sc);
+    }
+    // z БЕЗ повторного квантования: fp32 напрямую (дельта обучена в fp16 — int8-z размывал её)
+    for (int n = 0; n < N; ++n) {
+        float s = 0.f;
+        for (int j = 0; j < r; ++j) s += (float)zf[j] * (float)cm->B[(size_t)j * N + n];
+        float add = s * (float)*(const __fp16*)(cm->Bal + n);
+            float yo = fabsf((float)*(const __fp16*)(yout + n)); if (yo > yomax) yomax = yo; }
+        ((__fp16*)yout)[n] = (__fp16)((float)*(const __fp16*)(yout + n) + add);
+    }
 }
