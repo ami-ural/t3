@@ -336,7 +336,9 @@ static void rope(uint16_t* xq_, int T, int H, int pos0) {
 }
 
 // attention для одного токена: q [heads][HD] fp16; k/v из кэша приложения app, длина T
+static int use_fp16_attn = -1;
 static void attn1(int app, const uint16_t* q, int T, int pos0, uint16_t* out) {
+    if (use_fp16_attn < 0) use_fp16_attn = getenv("T3_FP16ATTN") ? 1 : 0;
     int HD = M.hd, HQ = M.heads / M.kv;
     float sc = 1.0f / sqrtf((float)HD);
     for (int h = 0; h < M.heads; ++h) {
@@ -345,22 +347,54 @@ static void attn1(int app, const uint16_t* q, int T, int pos0, uint16_t* out) {
         float scores[8192];
         const int HD8 = HD / 8;
         const __fp16* qr = (const __fp16*)q + (size_t)h * HD;
-        for (int t = 0; t < T; ++t) {
-            const __fp16* kr = (const __fp16*)kh + (size_t)(pos0 + t) * HD;
-            float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0);
-            for (int k = 0; k < HD8; ++k) {
-                float16x8_t qv = vld1q_f16(qr + k * 8);
-                float16x8_t kv = vld1q_f16(kr + k * 8);
-                a0 = vfmaq_f32(a0, vcvt_f32_f16(vget_low_f16(qv)), vcvt_f32_f16(vget_low_f16(kv)));
-                a1 = vfmaq_f32(a1, vcvt_f32_f16(vget_high_f16(qv)), vcvt_f32_f16(vget_high_f16(kv)));
+        if (use_fp16_attn) {
+            // MLX-семантика: q предмасштаб в fp16; произведения fp16 (округление), сумма fp32; выход GEMM — fp16
+            __fp16 qsh[256];
+            for (int i = 0; i < HD; ++i) qsh[i] = (__fp16)((float)qr[i] * sc);
+            for (int t = 0; t < T; ++t) {
+                const __fp16* kr = (const __fp16*)kh + (size_t)(pos0 + t) * HD;
+                float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0);
+                for (int k = 0; k < HD8; ++k) {
+                    float16x8_t p = vmulq_f16(vld1q_f16(qsh + k * 8), vld1q_f16(kr + k * 8));
+                    a0 = vaddq_f32(a0, vcvt_f32_f16(vget_low_f16(p)));
+                    a1 = vaddq_f32(a1, vcvt_f32_f16(vget_high_f16(p)));
+                }
+                scores[t] = (float)(__fp16)(vaddvq_f32(a0) + vaddvq_f32(a1));
             }
-            scores[t] = (vaddvq_f32(a0) + vaddvq_f32(a1)) * sc;
+        } else {
+            for (int t = 0; t < T; ++t) {
+                const __fp16* kr = (const __fp16*)kh + (size_t)(pos0 + t) * HD;
+                float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0);
+                for (int k = 0; k < HD8; ++k) {
+                    float16x8_t qv = vld1q_f16(qr + k * 8);
+                    float16x8_t kv = vld1q_f16(kr + k * 8);
+                    a0 = vfmaq_f32(a0, vcvt_f32_f16(vget_low_f16(qv)), vcvt_f32_f16(vget_low_f16(kv)));
+                    a1 = vfmaq_f32(a1, vcvt_f32_f16(vget_high_f16(qv)), vcvt_f32_f16(vget_high_f16(kv)));
+                }
+                scores[t] = (vaddvq_f32(a0) + vaddvq_f32(a1)) * sc;
+            }
         }
         float mx = scores[0];
         for (int t = 1; t < T; ++t) if (scores[t] > mx) mx = scores[t];
         float sum = 0.f;
         for (int t = 0; t < T; ++t) { scores[t] = expf(scores[t] - mx); sum += scores[t]; }
         __fp16* orow = (__fp16*)out + (size_t)h * HD;
+        if (use_fp16_attn) {
+            // взвешивание V: веса fp16, произведения fp16, накопление fp32 в регистрах, одно округление
+            static __fp16 whs[8192];
+            for (int t = 0; t < T; ++t) whs[t] = (__fp16)(scores[t] / sum);
+            for (int k = 0; k < HD8; ++k) {
+                float32x4_t lo = vdupq_n_f32(0), hi = vdupq_n_f32(0);
+                for (int t = 0; t < T; ++t) {
+                    float16x8_t wv = vdupq_n_f16(whs[t]);
+                    float16x8_t vv = vld1q_f16((const __fp16*)vh + (size_t)(pos0 + t) * HD + k * 8);
+                    float16x8_t p = vmulq_f16(wv, vv);
+                    lo = vaddq_f32(lo, vcvt_f32_f16(vget_low_f16(p)));
+                    hi = vaddq_f32(hi, vcvt_f32_f16(vget_high_f16(p)));
+                }
+                vst1q_f16(orow + k * 8, vcombine_f16(vcvt_f16_f32(lo), vcvt_f16_f32(hi)));
+            }
+        } else {
         for (int i = 0; i < HD; ++i) orow[i] = (__fp16)0.f;
         for (int t = 0; t < T; ++t) {
             float w = scores[t] / sum;
@@ -378,6 +412,7 @@ static void attn1(int app, const uint16_t* q, int T, int pos0, uint16_t* out) {
             vst1_f16((__fp16*)orow + 4, vcvt_f16_f32(o1));
             vst1_f16((__fp16*)orow + 8, vcvt_f16_f32(o2));
             vst1_f16((__fp16*)orow + 12, vcvt_f16_f32(o3));
+        }
         }
     }
 }
