@@ -185,7 +185,7 @@ class T3(nn.Module):
         self.lnf = nn.RMSNorm(dim)
         self.head_w = self.embed.weight            # tied
     def __call__(self, ids):
-        h = self.embed(ids)
+        h = self.embed(ids).astype(mx.float16)   # поток активаций fp16: без каста embed(fp32) тянул ВЕСЬ ствол в fp32-GEMM
         ps, z0, z1 = LOOP["passes"], LOOP["z0"], LOOP["z1"]
         for i, b in enumerate(self.blocks):
             h = b(h)
@@ -223,7 +223,7 @@ def loss_fn_seg(m, ids):
     nll, cnt = 0.0, 0
     for st in range(0, T, step):
         e = min(st + step, T)
-        lg = (h[:, st:e + 1] @ mx.transpose(m.head_w)).astype(mx.float32)
+        lg = (h[:, st:e + 1] @ mx.transpose(m.head_w).astype(mx.float16)).astype(mx.float32)
         lp = mx.logsumexp(lg[:, :-1, :], axis=-1) - mx.take_along_axis(
             lg[:, :-1, :], tgt[:, st:e][:, :, None], axis=2).squeeze(2)
         nll = nll + lp.sum(); cnt += lp.size

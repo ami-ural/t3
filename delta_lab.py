@@ -153,7 +153,7 @@ def block_fwd_delta(b, x, dz):
     return x + d
 
 def t3_fwd(model, ids, deltas=None):
-    h = model.embed(ids)
+    h = model.embed(ids).astype(mx.float16)
     ps, z0, z1 = LOOP["passes"], LOOP["z0"], LOOP["z1"]
     for i, b in enumerate(model.blocks):
         dz = deltas.get(i) if deltas else None
@@ -239,7 +239,7 @@ class KVSession:
         return out
 
     def prefill(self, ids):
-        x = self.m.embed(ids)
+        x = self.m.embed(ids).astype(mx.float16)
         cs = _rope_cs(0, int(ids.shape[1]))
         for key in self.plan:
             x = self._block(self.m.blocks[key[0]], x, key, cs)
@@ -254,7 +254,7 @@ class KVSession:
             x, kv = _block_pure(self.m.blocks[key[0]], x, (cache_list[2 * j], cache_list[2 * j + 1]),
                                 cs, self._dz(key[0]))
             new_cache += [kv[0], kv[1]]
-        lg = (self.m.lnf(x)[:, -1] @ mx.transpose(self.m.head_w)).astype(mx.float32)
+        lg = (self.m.lnf(x)[:, -1] @ mx.transpose(self.m.head_w).astype(mx.float16)).astype(mx.float32)
         return lg, *new_cache
 
     def step(self, token):
@@ -265,7 +265,7 @@ class KVSession:
                 x = self._block(self.m.blocks[key[0]], x, key, cs)
             self.T += 1
             h = self.m.lnf(x)
-            return (h[:, -1] @ mx.transpose(self.m.head_w)).astype(mx.float32)
+            return (h[:, -1] @ mx.transpose(self.m.head_w).astype(mx.float16)).astype(mx.float32)
         if self._step_c is None:
             self._step_c = mx.compile(self._step_fn, shapeless=True)
         cs = _rope_cs(self.T, 1)
@@ -290,7 +290,7 @@ class KVSession:
 def gen_kv(model, prompt_ids, deltas=None, n=48, eos=1):
     s = KVSession(model, deltas)
     h = s.prefill(mx.array([prompt_ids]))
-    lg = (h[:, -1] @ mx.transpose(model.head_w)).astype(mx.float32)
+    lg = (h[:, -1] @ mx.transpose(model.head_w).astype(mx.float16)).astype(mx.float32)
     out = []
     for _ in range(n):
         nxt = int(mx.argmax(lg, axis=-1)[0])
@@ -302,7 +302,7 @@ def gen_kv(model, prompt_ids, deltas=None, n=48, eos=1):
 
 def lm_loss(model, ids, deltas=None):
     h = t3_fwd(model, ids, deltas)
-    lg = (h[:, :-1] @ mx.transpose(model.head_w)).astype(mx.float32)
+    lg = (h[:, :-1] @ mx.transpose(model.head_w).astype(mx.float16)).astype(mx.float32)
     tgt = ids[:, 1:]
     lp = mx.logsumexp(lg, axis=-1) - mx.take_along_axis(lg, tgt[:, :, None], axis=2).squeeze(2)
     return lp.sum() / lp.size
@@ -458,7 +458,7 @@ def merge_deltas(*ds):
 
 def _logits_last(model, ids, deltas=None):
     h = t3_fwd(model, ids, deltas)
-    return (h[:, -1] @ mx.transpose(model.head_w)).astype(mx.float32)
+    return (h[:, -1] @ mx.transpose(model.head_w).astype(mx.float16)).astype(mx.float32)
 
 def gen(model, prompt_ids, deltas=None, n=24, temperature=0.0):
     ids = mx.array([prompt_ids])
