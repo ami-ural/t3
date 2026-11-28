@@ -37,7 +37,6 @@ p.add_argument("--spectral-alpha", type=float, default=0.0, help="дробная
 p.add_argument("--softq", action="store_true", help="CAT-Q-проекция: обучаемый per-channel порог + мягкая тернаризация (без STE)")
 p.add_argument("--softq-beta", type=float, default=4.0, help="крутизна мягкой тернаризации (tanh)")
 LD = {"bf16": False}
-QSTEP = {"n": 0}   # кэш квантованных весов валиден в пределах одного шага оптимизатора
 a = p.parse_args()
 LD["bf16"] = bool(a.latent_bf16)
 cfg = json.load(open(a.config))
@@ -74,18 +73,6 @@ def _qlambda():
     k = int(QANNEAL["frac"] * QANNEAL["total"])
     return min(1.0, (QANNEAL["step"] + 1) / max(1, k))
 
-if hasattr(mx, "custom_function"):
-    @mx.custom_function
-    def _ste_forward(wq, lat):
-        return wq                        # значение: квантованный вес (кэш)
-    @_ste_forward.vjp
-    def _ste_vjp(primals, cotan, _out):   # ПОРЯДОК MLX 0.32: (primals, cotan, output)
-        wq, lat = primals
-        return mx.zeros_like(wq), cotan.astype(lat.dtype)   # градиент в латент: тождество (STE)
-else:
-    def _ste_forward(wq, lat):
-        return wq + (lat.astype(mx.float16) - mx.stop_gradient(lat.astype(mx.float16)))
-
 class T3Linear(nn.Module):
     def __init__(self, d_in, d_out, softq=False):
         super().__init__()
@@ -95,8 +82,6 @@ class T3Linear(nn.Module):
             lat = lat.astype(mx.bfloat16)
         self.latent = lat
         self.softq = softq
-        self._wq = None                       # кэш квантованных весов (на шаг оптимизатора)
-        self._wq_step = -1
         if softq:
             # обучаемый per-output-channel масштаб, инициализирован как mean|w|
             self.qscale = mx.mean(mx.abs(self.latent), axis=0, keepdims=True)
@@ -105,16 +90,14 @@ class T3Linear(nn.Module):
         if self.softq:
             a = self.qscale.astype(mx.float16)                 # learnable (CAT-Q)
             w_q = a * (mx.tanh(SOFTQ_BETA * w / a) / TANH_BETA)
-            return x @ w_q                                     # гладкий градиент, без STE
-        if self._wq is None or self._wq_step != QSTEP["n"]:
+            w_used = w_q                                       # гладкий градиент, без STE
+        else:
             alpha = mx.mean(mx.abs(w), axis=0, keepdims=True)  # per-output-channel
             w_q = alpha * mx.clip(mx.round(w / alpha), -1, 1)
             lam = _qlambda()
             if lam < 1.0:
                 w_q = (1.0 - lam) * w + lam * w_q              # annealing
-            self._wq = w_q.astype(mx.float16)
-            self._wq_step = QSTEP["n"]
-        w_used = _ste_forward(self._wq, self.latent)
+            w_used = (w + mx.stop_gradient(w_q - w)).astype(mx.float16)  # каст ДО матмула: латент(fp32) иначе промоутит в fp32-GEMM
         return x @ w_used
 
 class StuckMeter:
@@ -546,13 +529,10 @@ while TOTAL is None or state["step"] < TOTAL:
         for ps, p, g in muon_jobs:
             _set_param(model, ps, MUON.step(ps, p, g))
         mx.eval(model.parameters())
-        QSTEP["n"] += 1          # инвалидация кэша квантованных весов
     elif LISA > 0:
         model.update(opt.apply_gradients(acc, active))   # обновляются только активные пути
-        QSTEP["n"] += 1
     else:
         opt.update(model, acc)
-        QSTEP["n"] += 1
     mx.eval(model.parameters(), opt.state)
     t_opt = time.time() - to
     del acc
