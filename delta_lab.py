@@ -495,7 +495,6 @@ def main():
         doc = open(a.doc, encoding="utf-8").read() if a.doc else \
               (DOC_CONFLICT if a.conflict else DOC)
         ids = tok.encode(doc).ids + [1]
-        x = mx.array([ids])
         print(f"документ: {len(ids)} токенов", flush=True)
         deltas = mk_deltas(layers, a.rank, mask_frac=a.mask, seed=a.seed, ste=a.ste)
         if a.mask > 0:
@@ -503,14 +502,19 @@ def main():
             print(f"маски каналов: frac={a.mask}, seed={a.seed}, активных каналов суммарно {tot}", flush=True)
         run_probes(tok, model, None, "база (без дельты)")
         import mlx.optimizers as optim
+        import random as _rnd
+        rng = _rnd.Random(17)
+        W = min(2048, len(ids))                # большие пакеты: окна, не один гигантский forward
         group = nn.Module()
         group.d = deltas
-        loss_g = mx.value_and_grad(lambda g: lm_loss(model, x, g.d))
+        loss_g = mx.value_and_grad(lambda g, x: lm_loss(model, x, g.d))
         opt = optim.Adam(learning_rate=a.lr, betas=(0.9, 0.95))
         opt.init(group.parameters())
         t0 = time.time()
         for s in range(a.steps):
-            L, g = loss_g(group)
+            off = rng.randrange(0, max(1, len(ids) - W))
+            x = mx.array([ids[off:off + W]])
+            L, g = loss_g(group, x)
             opt.update(group, g)
             mx.eval(group.parameters(), L)
             if (s + 1) % 25 == 0:

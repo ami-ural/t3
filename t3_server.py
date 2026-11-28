@@ -63,6 +63,33 @@ def answer(question, guided=True, max_tok=200):
 
 dl_FETCH, dl_FETCH_END, dl_EOS = 3, 4, 1
 
+ACT_RE = None
+
+def think(context, max_tok=160):
+    """Контракт T3Model: контекст -> действие {"say","fetch","shell","plan","done"}.
+    Генерация с пре-фетчем домена; JSON вырезаем из выдачи, при провале — дефолт-наблюдение."""
+    import re as _re
+    global ACT_RE
+    if ACT_RE is None:
+        ACT_RE = _re.compile(r"\{.*\}", _re.S)
+    prompt = (context + "\n\nДействие (JSON {\"say\": str|null, \"fetch\": str|null, "
+              "\"shell\": object|null, \"plan\": [str], \"done\": bool}): ")
+    text, prov = answer(prompt, guided=True, max_tok=max_tok)
+    act = {"say": None, "fetch": None, "shell": None, "plan": [], "done": False}
+    m = ACT_RE.search(text)
+    if m:
+        try:
+            parsed = json.loads(m.group(0))
+            for k in act:
+                if k in parsed:
+                    act[k] = parsed[k]
+        except Exception:
+            pass
+    if act["say"] is None and not act["fetch"] and not act["shell"] and not act["done"]:
+        act["say"] = text.strip()[:300] or "..."
+    act["_provenance"] = prov
+    return act
+
 class H(BaseHTTPRequestHandler):
     def _send(self, code, obj):
         b = json.dumps(obj, ensure_ascii=False).encode()
@@ -90,6 +117,13 @@ class H(BaseHTTPRequestHandler):
             t0 = time.time()
             ans, prov = answer(q, guided=body.get("guided", True), max_tok=int(body.get("max_tok", 200)))
             self._send(200, {"answer": ans, "provenance": prov, "sec": round(time.time() - t0, 1)})
+        elif self.path == "/think":
+            # контракт мозга каркаса: контекст -> структурированное действие агента
+            ctx = (body.get("context") or "").strip()
+            if not ctx:
+                return self._send(400, {"error": "empty context"})
+            act = think(ctx, max_tok=int(body.get("max_tokens", 160)))
+            self._send(200, act)
         elif self.path == "/domain":
             if body.get("unload"):
                 self._send(200, {"ok": True, "note": "v1: выгрузка автоматическая после ответа"})

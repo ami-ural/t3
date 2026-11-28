@@ -170,7 +170,7 @@ class Loop:
         import shell_rt
         shell_rt.ROOT = sandbox_root
         self.shell = shell_rt
-        self.fetch = ctx_mgr.fetch
+        self.fetch = self.ctx.fetch
     def run(self, goal, st=None, user_msg=None, max_steps=30):
         st = st or State()
         self._sid = st.sid
