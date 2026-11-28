@@ -174,6 +174,30 @@ def _rope_cs(pos, T, half=64):
     ang = mx.arange(pos, pos + T)[:, None] * inv[None, :]
     return mx.cos(ang)[None, :, None, :], mx.sin(ang)[None, :, None, :]
 
+_ROPE_P = None
+def _rope_p():
+    """Перестановочная матрица rotate_half [128,128]: (x @ P)[i] = x[(i+64)%128] * (i<64 ? -1 : 1)."""
+    global _ROPE_P
+    if _ROPE_P is None:
+        import numpy as np
+        D = 128
+        P = np.zeros((D, D), dtype=np.float16)
+        for j in range(D):
+            i = (j + D // 2) % D
+            P[j, i] = -1.0 if j < D // 2 else 1.0   # out[0:64] = -x[64:128]; out[64:128] = x[0:64]
+        _ROPE_P = mx.array(P)
+    return _ROPE_P
+
+def _rope_apply_perm(x, cs):
+    """RoPE без gather/slice: rotate_half — matmul с константной перестановкой (compile-friendly)."""
+    cos, sin = cs
+    D = x.shape[-1]
+    cosf = mx.concatenate([cos, cos], axis=-1)   # [.,64] -> [.,128]
+    sinf = mx.concatenate([sin, sin], axis=-1)
+    xh = mx.reshape(x, (-1, D)) @ _rope_p()
+    xr = mx.reshape(xh, x.shape)
+    return x * cosf + xr * sinf
+
 def _rope_apply(x, cs):
     cos, sin = cs
     half = x.shape[-1] // 2
@@ -194,6 +218,7 @@ def _block_pure(b, x, kv_in, cs, dz, ws=None):
     """Функциональный вариант: kv_in (K,V) или None -> (out, new_kv). Для mx.compile."""
     T = x.shape[1]
     h = b.ln1(x)
+    rope = _rope_apply   # perm-RoPE: отриц. вердикт (расхождение + нет выигрыша) — откат
     if ws is None:
         # горячий путь (некомпил): слитый qkv + slice — slice вне compile законен и быстрее
         nh = b.heads + 2 * b.kv_heads
@@ -206,7 +231,7 @@ def _block_pure(b, x, kv_in, cs, dz, ws=None):
         q = (h @ Wq).reshape(1, T, b.heads, b.head_dim)
         k = (h @ Wk).reshape(1, T, b.kv_heads, b.head_dim)
         v = (h @ Wv).reshape(1, T, b.kv_heads, b.head_dim)
-    q, k = _rope_apply(q, cs), _rope_apply(k, cs)
+    q, k = rope(q, cs), rope(k, cs)
     if kv_in is not None:
         k = mx.concatenate([kv_in[0], k], axis=1)
         v = mx.concatenate([kv_in[1], v], axis=1)

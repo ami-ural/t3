@@ -15,12 +15,15 @@ import domains as dm
 PORT = 8377
 STATE = {"model": None, "step": None, "tok": None, "registry": {}, "lock": threading.Lock()}
 
-def init():
+def init(device="gpu"):
     dl.LOOP.update(passes=3)   # боевой режим: слои 8–30 ×3 (печка совпадает)
+    if device == "cpu":
+        mx.set_default_device(mx.cpu)   # инференс на CPU: рядом с GPU-тренировкой без дележки
+    STATE["device"] = device
     STATE["tok"] = Tokenizer.from_file(dl.TOK)
     STATE["model"], STATE["step"], tag = dl.load_trunk()
     STATE["registry"] = dm.load()
-    print(f"[server] створ step {STATE['step']}, доменов {len(STATE['registry'])}, луп ×3", flush=True)
+    print(f"[server] створ step {STATE['step']}, доменов {len(STATE['registry'])}, луп ×3, устройство {device}", flush=True)
 
 def answer(question, guided=True, max_tok=200):
     model, tok = STATE["model"], STATE["tok"]
@@ -160,7 +163,11 @@ class H(BaseHTTPRequestHandler):
         pass
 
 if __name__ == "__main__":
-    init()
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--device", default="gpu", choices=["gpu", "cpu"])
+    a = ap.parse_args()
+    init(a.device)
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
     print(f"[server] :{PORT} слушает", flush=True)
     srv.serve_forever()
