@@ -432,6 +432,36 @@ int t3_argmax(void) {
     for (int i = 1; i < M.vocab; ++i) if (M.logits[i] > bv) { bv = M.logits[i]; bi = i; }
     return bi;
 }
+
+// ---- сэмплер: temp<=0 или top_k==1 -> argmax; иначе softmax(temp) по top-k ----
+static uint64_t rng_s = 0x9E3779B97F4A7C15ULL;
+void t3_seed(uint64_t s) { rng_s = s ? s : 0x9E3779B97F4A7C15ULL; }
+static inline uint64_t xs64(void) { uint64_t x = rng_s; x ^= x >> 12; x ^= x << 25; x ^= x >> 27; rng_s = x; return x * 0x2545F4914F6CDD1DULL; }
+static inline float xs_uni(void) { return (float)(xs64() >> 11) * (1.0f / 9007199254740992.0f); }
+int t3_sample(float temp, int top_k) {
+    const int V = M.vocab; const float* lg = M.logits;
+    if (temp <= 0.f || top_k == 1) return t3_argmax();
+    if (top_k <= 0) {   // полный софтмакс по словарю
+        float mx = lg[0]; for (int i = 1; i < V; ++i) if (lg[i] > mx) mx = lg[i];
+        double sum = 0; for (int i = 0; i < V; ++i) sum += expf((lg[i] - mx) / temp);
+        double r = (double)xs_uni() * sum, acc = 0;
+        for (int i = 0; i < V; ++i) { acc += expf((lg[i] - mx) / temp); if (r <= acc) return i; }
+        return V - 1;
+    }
+    int K = top_k > 512 ? 512 : top_k;   // предел рабочего массива; k>512 не нужен практически
+    static int idx[512]; static float val[512];
+    int n = 0;
+    for (int i = 0; i < V; ++i) {
+        float v = lg[i];
+        if (n < K) { int j = n++; while (j > 0 && val[j-1] < v) { val[j] = val[j-1]; idx[j] = idx[j-1]; --j; } val[j] = v; idx[j] = i; }
+        else if (v > val[K-1]) { int j = K-1; while (j > 0 && val[j-1] < v) { val[j] = val[j-1]; idx[j] = idx[j-1]; --j; } val[j] = v; idx[j] = i; }
+    }
+    float mx = val[0];
+    float sum = 0.f; for (int i = 0; i < n; ++i) { val[i] = expf((val[i] - mx) / temp); sum += val[i]; }
+    float r = xs_uni() * sum, acc = 0.f;
+    for (int i = 0; i < n; ++i) { acc += val[i]; if (r <= acc) return idx[i]; }
+    return idx[n-1];
+}
 const float* t3_logits(void) { return M.logits; }
 // отладка: выгрузить M.x (скрытое состояние последнего токена decode) в файл
 void t3_dump_x(const char* path) {
