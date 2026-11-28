@@ -27,6 +27,7 @@ p.add_argument("--resume", action="store_true")
 p.add_argument("--ckpt-every", type=int, default=50)
 p.add_argument("--compile", action="store_true", help="mx.compile loss (update-паттерн, как Т-мини)")
 p.add_argument("--latent-bf16", action="store_true", help="латенты bf16 вместо fp32 (проба: -6 ГБ RAM)")
+p.add_argument("--muon-compile", action="store_true", help="Muon: шаг целиком скомпилированным графом (проба темпа)")
 p.add_argument("--lisa-freeze", type=float, default=0.0,
                help="LISA: доля слоёв с пропуском dW на шаге (ротация; 0=выкл; compile игнорируется)")
 p.add_argument("--muon", action="store_true", help="Muon на 2D-латентах блоков (embed/head/norms — AdamW)")
@@ -242,10 +243,18 @@ else:
 
 class Muon:
     """Muon (Keller Jordan): momentum + Ньютон-Шульц (5, bf16), спектральный шаг.
-    Только 2D-матрицы тела; embed/tied-head/norms остаются на AdamW."""
-    def __init__(self, lr=0.02, momentum=0.95, wd=0.1):
+    Только 2D-матрицы тела; embed/tied-head/norms остаются на AdamW.
+    compile=True: шаг (momentum+NS5+update) — один скомпилированный граф на форму."""
+    def __init__(self, lr=0.02, momentum=0.95, wd=0.1, compile=False):
         self.lr, self.mom, self.wd = lr, momentum, wd
         self.buf = {}
+        self.compile = compile
+        self._c = None
+    def _fused(self, m, g, p, lr):
+        m2 = self.mom * m + g
+        o = self._ns5(m2)
+        sc = max(1.0, p.shape[0] / p.shape[1]) ** 0.5
+        return m2, p * (1 - lr * self.wd) - lr * (sc * o).astype(p.dtype)
     @staticmethod
     def _ns5(G, steps=5):
         a, b, c = 3.4445, -4.7750, 2.0315
@@ -262,6 +271,17 @@ class Muon:
         return mx.transpose(X) if tr else X
     def step(self, key, p, g):
         m = self.buf.get(key)
+        if self.compile:
+            if self._c is None:
+                try:
+                    self._c = mx.compile(self._fused)   # кэш по формам; предохранитель ниже
+                except Exception:
+                    self.compile = False
+            if self._c is not None:
+                m0 = mx.zeros_like(g) if m is None else m   # первый шаг: m2 = g (как в некомпил: без смешивания)
+                m2, p2 = self._c(m0, g, p, mx.array(self.lr))
+                self.buf[key] = m2
+                return p2
         m = g.astype(mx.float32) if m is None else self.mom * m + g
         self.buf[key] = m
         o = self._ns5(m)
@@ -277,7 +297,7 @@ opt = optim.AdamW(learning_rate=LR, betas=(0.9, 0.95),
                   weight_decay=0.1) if cfg.get("optimizer", "adamw") == "adamw" \
       else (_ for _ in ()).throw(RuntimeError("Muon: точка подключения v2.3"))
 CAUTIOUS = a.cautious
-MUON = Muon(lr=a.muon_lr) if a.muon else None
+MUON = Muon(lr=a.muon_lr, compile=getattr(a, "muon_compile", False)) if a.muon else None
 # NOTE: нормы/α-скейлы/эмбеддинг — без weight decay (исключения, реестр п.20)
 
 # ---- данные: uint32-шарды -> пакинг последовательностей ----
