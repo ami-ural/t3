@@ -29,6 +29,7 @@ typedef struct {
     uint16_t* lnf;
     // kv-кэш: [app 84][kv][maxc][hd] fp16 x K,V
     uint16_t* kc; uint16_t* vc;
+    int pos0;                  // смещение позиции (prefill ставит в T; decode продолжает)
     int napps; int plan[128][2];  // (layer, pass)
     uint16_t* x; uint16_t* hbuf; uint16_t* q; uint16_t* k; uint16_t* v;
     uint16_t* attn; uint16_t* g; uint16_t* u; uint16_t* act;
@@ -98,6 +99,177 @@ int t3_init(const char* path) {
     return 0;
 }
 
+// ---- M-параллельный prefill: все T позиций одним проходом слоя ----
+static int P_MAX = 0;                 // сколько строк выделено
+static uint16_t *xm, *hm, *qm, *attnm, *gm, *um, *actm;   // [T, ...] fp16
+static int8_t* xqm;                   // [T, FF] int8 квант
+static float* xscm;                   // [T] масштабы строк
+
+// прямые объявления (определения ниже)
+static void rmsnorm(const uint16_t*, const uint16_t*, int, uint16_t*);
+static float quant_row(const uint16_t*, int, int8_t*);
+static void attn1(int, const uint16_t*, int, int, uint16_t*);
+static void rope(uint16_t*, int, int, int);
+// rope для prefill: буфер [T][QN], QN=(heads+2kv)*hd; ротируем первые (heads+kv) голов (q и k), v пропускаем
+static void rope_prefill(uint16_t* xq_, int T, int base) {
+    int half = M.hd / 2, H = M.heads + M.kv, QN = (M.heads + 2 * M.kv) * M.hd;
+    for (int t = 0; t < T; ++t) {
+        const float* cs = M.rc + (size_t)(base + t) * half; const float* sn = M.rs + (size_t)(base + t) * half;
+        for (int h = 0; h < H; ++h) {
+            __fp16* row = (__fp16*)xq_ + (size_t)t * QN + (size_t)h * M.hd;
+            for (int i = 0; i < half; ++i) {
+                float a = row[i], b = row[i + half];
+                row[i] = (__fp16)(a * cs[i] - b * sn[i]);
+                row[i + half] = (__fp16)(b * cs[i] + a * sn[i]);
+            }
+        }
+    }
+}
+
+// прямые объявления (определения ниже)
+static void rmsnorm(const uint16_t*, const uint16_t*, int, uint16_t*);
+static float quant_row(const uint16_t*, int, int8_t*);
+static void attn1(int, const uint16_t*, int, int, uint16_t*);
+static void rope(uint16_t*, int, int, int);
+static void apply_app(int, int);
+extern int tern_mm_i8(const int8_t*, const int8_t*, const uint16_t*, const float*, uint16_t*, int, int, int, int);
+
+static void p_ensure(int T) {
+    if (T <= P_MAX) return;
+    free(xm); free(hm); free(qm); free(attnm); free(gm); free(um); free(actm); free(xqm); free(xscm);
+    const int D = M.dim, FF = M.dff, QN = (M.heads + 2 * M.kv) * M.hd;
+    #define R64(b) (((b) + 63) & ~63ULL)   // aligned_alloc требует размер кратным выравниванию
+    xm    = aligned_alloc(64, R64((size_t)T * D * 2));
+    hm    = aligned_alloc(64, R64((size_t)T * D * 2));
+    qm    = aligned_alloc(64, R64((size_t)T * QN * 2));
+    attnm = aligned_alloc(64, R64((size_t)T * D * 2));
+    gm    = aligned_alloc(64, R64((size_t)T * FF * 2));
+    um    = aligned_alloc(64, R64((size_t)T * FF * 2));
+    actm  = aligned_alloc(64, R64((size_t)T * FF * 2));
+    xqm   = aligned_alloc(64, R64((size_t)T * FF));
+    xscm  = aligned_alloc(64, R64((size_t)T * 4));
+    P_MAX = T;
+}
+
+// построчный rmsnorm для [M, n]
+static void rmsnorm_m(const uint16_t* x, const uint16_t* w, int M, int n, uint16_t* out) {
+    for (int m = 0; m < M; ++m) rmsnorm(x + (size_t)m * n, w, n, out + (size_t)m * n);
+}
+
+// построчный квант для [M, n]
+static void quant_mat(const uint16_t* x, int M, int n, int8_t* q, float* sc) {
+    for (int m = 0; m < M; ++m) sc[m] = quant_row(x + (size_t)m * n, n, q + (size_t)m * n);
+}
+
+// поэлементный SiLU(g)*u для [M, n] — скалярно, как в apply_app (vexpq в NEON нет)
+static void silu_mul_m(const uint16_t* g, const uint16_t* u, int M, int n, uint16_t* out) {
+    for (int m = 0; m < M; ++m) {
+        const __fp16* gr = (const __fp16*)g + (size_t)m * n;
+        const __fp16* ur = (const __fp16*)u + (size_t)m * n;
+        __fp16* orow = (__fp16*)out + (size_t)m * n;
+        for (int i = 0; i < n; ++i) {
+            float gv = (float)gr[i];
+            orow[i] = (__fp16)((gv / (1.0f + expf(-gv))) * (float)ur[i]);
+        }
+    }
+}
+
+// residual add: x[m,i] += h[m,i]
+static void add_m(uint16_t* x, const uint16_t* h, int M, int n) {
+    for (int m = 0; m < M; ++m) {
+        __fp16* xr = (__fp16*)x + (size_t)m * n;
+        const __fp16* hr = (const __fp16*)h + (size_t)m * n;
+        int n8 = n / 8;
+        for (int i = 0; i < n8; ++i) vst1q_f16(xr + i * 8, vaddq_f16(vld1q_f16(xr + i * 8), vld1q_f16(hr + i * 8)));
+        for (int i = n8 * 8; i < n; ++i) xr[i] = (__fp16)((float)xr[i] + (float)hr[i]);
+    }
+}
+
+// каузальный attention для T запросов: строка t против кэша (base..base+t)
+static void attn_prefill(int app, const uint16_t* q, int T, int base, uint16_t* out) {
+    const int D = M.dim, QN = (M.heads + 2 * M.kv) * M.hd;
+    for (int t = 0; t < T; ++t) attn1(app, q + (size_t)t * QN, t + 1, base, out + (size_t)t * D);
+}
+
+// prefill: ids [T] -> кэш 0..T-1 заполнен, логиты последней позиции в M.logits
+// napps_lim > 0 — отладка: остановиться после стольких применений (0 = все)
+// base — начальная позиция в кэше (для чанков длинного контекста)
+static void t3_prefill_base(const uint32_t* ids, int T, int napps_lim, int base) {
+    p_ensure(T);
+    M.pos0 = base;
+    const int D = M.dim, FF = M.dff, QN = (M.heads + 2 * M.kv) * M.hd;
+    const int qn = M.heads * M.hd, kn = M.kv * M.hd;
+    for (int t = 0; t < T; ++t) memcpy(xm + (size_t)t * D, M.embed + (size_t)ids[t] * D, D * 2);
+    const int na = napps_lim > 0 ? napps_lim : M.napps;
+    for (int a = 0; a < na; ++a) {
+        const int L = M.plan[a][0];
+        rmsnorm_m(xm, M.ln[0][L], T, D, hm);
+        quant_mat(hm, T, D, xqm, xscm);
+        tern_mm_i8(xqm, M.codes[0][L], M.alpha[0][L], xscm, qm, T, D, QN, MAXTHREADS);
+        rope_prefill(qm, T, base);
+        uint16_t* kcache = M.kc + ((size_t)a * M.kv * M.maxc) * M.hd;
+        uint16_t* vcache = M.vc + ((size_t)a * M.kv * M.maxc) * M.hd;
+        for (int t = 0; t < T; ++t) {
+            memcpy(kcache + (size_t)(base + t) * kn, qm + (size_t)t * QN + qn, kn * 2);
+            memcpy(vcache + (size_t)(base + t) * kn, qm + (size_t)t * QN + qn + kn, kn * 2);
+        }
+        attn_prefill(a, qm, T, base, attnm);
+        quant_mat(attnm, T, D, xqm, xscm);
+        tern_mm_i8(xqm, M.codes[1][L], M.alpha[1][L], xscm, hm, T, D, D, MAXTHREADS);
+        add_m(xm, hm, T, D);
+        rmsnorm_m(xm, M.ln[1][L], T, D, hm);
+        quant_mat(hm, T, D, xqm, xscm);
+        tern_mm_i8(xqm, M.codes[2][L], M.alpha[2][L], xscm, gm, T, D, FF, MAXTHREADS);
+        tern_mm_i8(xqm, M.codes[3][L], M.alpha[3][L], xscm, um, T, D, FF, MAXTHREADS);
+        if (cap_on && L >= 15 && L < 29) {
+            for (int t = 0; t < T; ++t) {
+                cap_apply(&CAP[L][0], hm + (size_t)t * D, D, FF, gm + (size_t)t * FF);
+                cap_apply(&CAP[L][1], hm + (size_t)t * D, D, FF, um + (size_t)t * FF);
+            }
+        }
+        silu_mul_m(gm, um, T, FF, actm);
+        quant_mat(actm, T, FF, xqm, xscm);
+        tern_mm_i8(xqm, M.codes[4][L], M.alpha[4][L], xscm, hm, T, FF, D, MAXTHREADS);
+        if (cap_on && L >= 15 && L < 29)
+            for (int t = 0; t < T; ++t) cap_apply(&CAP[L][2], actm + (size_t)t * FF, FF, D, hm + (size_t)t * D);
+        add_m(xm, hm, T, D);
+    }
+    rmsnorm(xm + (size_t)(T - 1) * D, M.lnf, D, M.hbuf);
+    head_logits(M.hbuf, M.logits, MAXTHREADS);
+    M.pos0 = base + T;
+}
+
+void t3_prefill_limited(const uint32_t* ids, int T, int napps_lim) { t3_prefill_base(ids, T, napps_lim, 0); }
+
+#define T3_PREFILL_CHUNK 1024
+void t3_prefill(const uint32_t* ids, int T) {
+    if (T <= T3_PREFILL_CHUNK) { t3_prefill_base(ids, T, 0, 0); return; }
+    int done = 0;
+    while (done < T) {
+        int tc = T - done < T3_PREFILL_CHUNK ? T - done : T3_PREFILL_CHUNK;
+        t3_prefill_base(ids + done, tc, 0, done);
+        done += tc;
+    }
+}
+
+// отладка: decode, но для ПОСЛЕДНЕГО токена остановиться после napps_lim применений
+// (предполагается, что ids имеет длину T: сначала идут T-1 полных токенов, последний — частичный)
+void t3_forward_limited(const uint32_t* ids, int T, int napps_lim) {
+    int D = M.dim;
+    M.pos0 = 0;
+    for (int t = 0; t < T; ++t) {
+        memcpy(M.x, M.embed + (size_t)ids[t] * D, D * 2);
+        int na = (t == T - 1 && napps_lim > 0) ? napps_lim : M.napps;
+        for (int a = 0; a < na; ++a) apply_app(a, t);   // позиция = t (pos0=0 всегда, инкремент только в конце)
+        if (t < T - 1) continue;
+        rmsnorm(M.x, M.lnf, D, M.hbuf);
+        head_logits(M.hbuf, M.logits, MAXTHREADS);
+    }
+    M.pos0 = T;
+}
+
+void t3_reset_pos(void) { M.pos0 = 0; }
+
 // rmsnorm: fp16 in/out, fp32 accum
 static void rmsnorm(const uint16_t* x, const uint16_t* w, int n, uint16_t* out) {
     float ss = 0.f;
@@ -132,11 +304,13 @@ static void ternmm1(const uint16_t* x, const int8_t* codes, const uint16_t* alph
     tern_mm_i8(xq, codes, alpha, xsc, y, 1, K, N, MAXTHREADS);
 }
 
-// rope для [T][H][HD]
-static void rope(uint16_t* xq_, int T, int H) {
+// rope для [T][H][HD]; позиции = pos0 + t (декод передаёт текущий pos, prefill — 0)
+// ВНИМАНИЕ: stride строки = H*hd. Для qkv-буфера декода H=(heads+2kv) и q+k ротируются в начале,
+// v в хвосте НЕ трогается. Для prefill см. rope_prefill (там H=heads+kv поверх stride QN).
+static void rope(uint16_t* xq_, int T, int H, int pos0) {
     int half = M.hd / 2;
     for (int t = 0; t < T; ++t) {
-        const float* cs = M.rc + t * half; const float* sn = M.rs + t * half;
+        const float* cs = M.rc + (size_t)(pos0 + t) * half; const float* sn = M.rs + (size_t)(pos0 + t) * half;
         for (int h = 0; h < H; ++h) {
             __fp16* row = (__fp16*)xq_ + ((size_t)t * H + h) * M.hd;
             for (int i = 0; i < half; ++i) {
@@ -159,7 +333,7 @@ static void attn1(int app, const uint16_t* q, int T, int pos0, uint16_t* out) {
         const int HD8 = HD / 8;
         const __fp16* qr = (const __fp16*)q + (size_t)h * HD;
         for (int t = 0; t < T; ++t) {
-            const __fp16* kr = (const __fp16*)kh + (size_t)t * HD;
+            const __fp16* kr = (const __fp16*)kh + (size_t)(pos0 + t) * HD;
             float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0);
             for (int k = 0; k < HD8; ++k) {
                 float16x8_t qv = vld1q_f16(qr + k * 8);
@@ -178,7 +352,7 @@ static void attn1(int app, const uint16_t* q, int T, int pos0, uint16_t* out) {
         for (int t = 0; t < T; ++t) {
             float w = scores[t] / sum;
             float32x4_t wv = vdupq_n_f32(w);
-            const __fp16* vr = (const __fp16*)vh + (size_t)t * HD;
+            const __fp16* vr = (const __fp16*)vh + (size_t)(pos0 + t) * HD;
             float32x4_t o0 = vcvt_f32_f16(vld1_f16((const __fp16*)orow));
             float32x4_t o1 = vcvt_f32_f16(vld1_f16((const __fp16*)orow + 4));
             float32x4_t o2 = vcvt_f32_f16(vld1_f16((const __fp16*)orow + 8));
@@ -204,7 +378,7 @@ static void apply_app(int app, int pos) {
     int D = M.dim, HD = M.hd, FF = M.dff;
     PROF(0, rmsnorm(M.x, M.ln[0][L], D, M.hbuf));
     PROF(1, ternmm1(M.hbuf, M.codes[0][L], M.alpha[0][L], D, (M.heads + 2 * M.kv) * HD, M.q));
-    PROF(2, rope(M.q, 1, M.heads + M.kv));   // ТОЛЬКО q и k; v не ротируется
+    PROF(2, rope(M.q, 1, M.heads + M.kv, pos));   // ТОЛЬКО q и k; v не ротируется
     // split q/k/v в кэш
     int qn = M.heads * HD, kn = M.kv * HD;
     uint16_t* kcache = M.kc + ((size_t)app * M.kv * M.maxc) * HD;
@@ -235,16 +409,18 @@ static void apply_app(int app, int pos) {
 }
 
 // прямой проход: ids [T] -> логиты последней позиции (prefill T>1, decode T=1)
+// позиции продолжают счёт от M.pos0 (после t3_prefill — от T)
 void t3_forward(const uint32_t* ids, int T) {
     int D = M.dim;
     for (int t = 0; t < T; ++t) {
         memcpy(M.x, M.embed + (size_t)ids[t] * D, D * 2);
-        for (int a = 0; a < M.napps; ++a) apply_app(a, t);
+        for (int a = 0; a < M.napps; ++a) apply_app(a, M.pos0 + t);
         if (t < T - 1) continue;   // промежуточные логиты не нужны
         rmsnorm(M.x, M.lnf, D, M.hbuf);
         head_logits(M.hbuf, M.logits, MAXTHREADS);
         acc_n++;
     }
+    M.pos0 += T;
 }
 
 void t3_prof_dump(void) {
@@ -257,6 +433,28 @@ int t3_argmax(void) {
     return bi;
 }
 const float* t3_logits(void) { return M.logits; }
+// отладка: выгрузить M.x (скрытое состояние последнего токена decode) в файл
+void t3_dump_x(const char* path) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(M.x, 2, M.dim, f);
+    fclose(f);
+}
+// отладка: скопировать последнюю строку prefill в M.x (чтобы dump работал для обоих путей)
+void t3_sync_x_from_prefill(int T) { memcpy(M.x, xm + (size_t)(T - 1) * M.dim, M.dim * 2); }
+// отладка: дамп внутренних буферов prefill/decode
+void t3_dbg_buf(int which, const char* path) {
+    int D = M.dim, FF = M.dff, QN = (M.heads + 2 * M.kv) * M.hd;
+    const uint16_t* src = M.x; int n = D;
+    if (which == 1) { src = M.q; n = QN; }        // decode: q после rope
+    if (which == 2) { src = M.attn; n = D; }      // decode: attn out
+    if (which == 3) { src = qm; n = QN * P_MAX; } // prefill: весь qm
+    if (which == 4) { src = attnm; n = D * P_MAX; }
+    if (which == 5) { src = hm; n = D * P_MAX; }  // prefill: hm
+    if (which == 6) { src = M.hbuf; n = D; }      // decode: hbuf
+    FILE* f = fopen(path, "wb"); if (!f) return;
+    fwrite(src, 2, n, f); fclose(f);
+}
 
 // ---- head: logits[v] = dot(x, emb[v]) fp16, NEON 8-wide, потоки по vocab ----
 typedef struct { const uint16_t* x; const uint16_t* emb; float* out; int D, V, v0, v1; } headjob;
@@ -339,7 +537,6 @@ static void cap_apply(const cap_t* cm, const uint16_t* xin, int K, int N, uint16
         float s = 0.f;
         for (int j = 0; j < r; ++j) s += (float)zf[j] * (float)cm->B[(size_t)j * N + n];
         float add = s * (float)*(const __fp16*)(cm->Bal + n);
-            float yo = fabsf((float)*(const __fp16*)(yout + n)); if (yo > yomax) yomax = yo; }
         ((__fp16*)yout)[n] = (__fp16)((float)*(const __fp16*)(yout + n) + add);
     }
 }
