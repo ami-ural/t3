@@ -42,10 +42,10 @@ def main():
         n += 1
         if n % 40 == 0:
             print(f"  {n} матриц, {time.time()-t0:.0f}с", flush=True)
-    # нетернарные веса (ln, embed) — как есть
+    # нетернарные веса (ln, embed, head) — в fp16, чтобы не тянуть fp32-наследие тренера
     for k, v in arrays.items():
         if k.startswith("w|") and not k.endswith(".latent"):
-            out[k] = v
+            out[k] = v.astype(mx.float16)
     mx.savez(OUT, **out)
     mx.savez(PACK, **pack)
     mb1, mb2 = os.path.getsize(OUT) / 1e9, os.path.getsize(PACK) / 1e9
