@@ -136,6 +136,13 @@ class H(BaseHTTPRequestHandler):
                              max_tok=int(req.get("max_tok", 200)),
                              temp=float(req.get("temp", 0.0)), top_k=int(req.get("top_k", 0)))
             self._send(200, {"answer": a, "provenance": prov, "sec": round(time.time() - t0, 1)})
+        elif self.path == "/think":
+            # контракт мозга каркаса: контекст -> структурированное действие агента
+            ctx = (req.get("context") or "").strip()
+            if not ctx:
+                self._send(400, {"error": "empty context"}); return
+            act = think(ctx, max_tok=min(int(req.get("max_tokens", 160)), 128))
+            self._send(200, act)
         elif self.path == "/domain":
             if req.get("unload"):
                 with STATE["lock"]:
