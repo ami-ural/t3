@@ -92,19 +92,27 @@ typedef struct {
 static void* tern_i8_worker(void* arg) {
     job_i8_t* j = (job_i8_t*)arg;
     const int K16 = j->K / 16;
-    for (int n = j->n0; n < j->n1; ++n) {
+    int n = j->n0;
+    for (; n < j->n1; ++n) {
         const int8_t* crow = j->codes + (size_t)n * j->K;
         for (int m = 0; m < j->M; ++m) {
             const int8_t* xrow = j->x + (size_t)m * j->K;
             const int8_t* c = crow;
-            int32x4_t acc = vdupq_n_s32(0);
-            for (int k16 = 0; k16 < K16; ++k16) {
-                int8x16_t a = vld1q_s8(xrow);
-                int8x16_t b = vld1q_s8(c);
-                acc = vdotq_s32(acc, a, b);
+            int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
+            int32x4_t acc2 = vdupq_n_s32(0), acc3 = vdupq_n_s32(0);
+            int k16 = 0;
+            for (; k16 + 4 <= K16; k16 += 4) {   // unroll x4, 4 независимые цепочки
+                acc0 = vdotq_s32(acc0, vld1q_s8(xrow),      vld1q_s8(c));
+                acc1 = vdotq_s32(acc1, vld1q_s8(xrow + 16), vld1q_s8(c + 16));
+                acc2 = vdotq_s32(acc2, vld1q_s8(xrow + 32), vld1q_s8(c + 32));
+                acc3 = vdotq_s32(acc3, vld1q_s8(xrow + 48), vld1q_s8(c + 48));
+                xrow += 64; c += 64;
+            }
+            for (; k16 < K16; ++k16) {
+                acc0 = vdotq_s32(acc0, vld1q_s8(xrow), vld1q_s8(c));
                 xrow += 16; c += 16;
             }
-            int sum = vaddvq_s32(acc);
+            int sum = vaddvq_s32(vaddq_s32(vaddq_s32(acc0, acc1), vaddq_s32(acc2, acc3)));
             for (int k = K16 * 16; k < j->K; ++k) {   // хвост
                 sum += (int)(*xrow++) * (int)(*c++);
             }

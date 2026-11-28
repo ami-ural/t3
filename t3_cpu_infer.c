@@ -1,0 +1,252 @@
+// t3_cpu_infer.c — полный декод Т-3 на CPU: шаг одним C-вызовом, без Python-контура.
+// Загружает t3_cpu.bin (export_cpu.py). Тернарные матмулы — SDOT (vdotq_s32), head — NEON fp16.
+// Сборка: clang -O3 -arch arm64 -shared -fPIC t3_cpu_infer.c -o libt3cpu.dylib -lpthread
+#include <arm_neon.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <pthread.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <stdio.h>
+
+#define MAXTHREADS 16
+
+typedef struct {
+    int dim, heads, kv, layers, dff, vocab, maxc, hd;
+    uint8_t* base;           // mmap
+    // раскладка (вычисляется в init): per layer: qkv/proj/gate/up/down codes+alpha, ln1, ln2; embed; rope cos/sin; lnf
+    int8_t*  codes[5][64];   // [mat][layer] -> [N,K] int8
+    uint16_t* alpha[5][64];  // [mat][layer] -> [N] fp16
+    int N[5];                // выходные размеры матриц
+    uint16_t* ln[2][64];     // ln1/ln2 [layer] -> [dim]
+    uint16_t* embed;         // [vocab, dim]
+    float* rc; float* rs;    // rope [maxc, hd/2]
+    uint16_t* lnf;
+    // kv-кэш: [app 84][kv][maxc][hd] fp16 x K,V
+    uint16_t* kc; uint16_t* vc;
+    int napps; int plan[128][2];  // (layer, pass)
+    uint16_t* x; uint16_t* hbuf; uint16_t* q; uint16_t* k; uint16_t* v;
+    uint16_t* attn; uint16_t* g; uint16_t* u; uint16_t* act;
+    float* logits;
+} t3_t;
+static t3_t M;
+
+static int tern_i8_1row(const uint16_t* xrow, const int8_t* codes, const uint16_t* alpha,
+                        int K, int N, uint16_t* y, int nthreads);
+static void head_logits(const uint16_t* x, float* logits, int nthreads);
+
+int t3_init(const char* path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st; fstat(fd, &st);
+    uint8_t* b = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    if (b == MAP_FAILED) return -2;
+    uint8_t magic[8]; memcpy(magic, b, 8);
+    if (memcmp(magic, "T3CPUB01", 8)) return -3;
+    uint32_t* H = (uint32_t*)(b + 8);
+    M.dim = H[1]; M.heads = H[2]; M.kv = H[3]; M.layers = H[4]; M.dff = H[5]; M.vocab = H[6]; M.maxc = H[7];
+    M.hd = M.dim / M.heads;
+    M.base = b;
+    uint8_t* p = b + 8 + 8 * 4;   // 8s magic + u32 version + 7 x u32
+    const int D = M.dim, FF = M.dff, HD = M.hd;
+    M.N[0] = (M.heads + 2 * M.kv) * HD; M.N[1] = D; M.N[2] = FF; M.N[3] = FF; M.N[4] = D;
+    for (int i = 0; i < M.layers; ++i) {
+        for (int m = 0; m < 5; ++m) {
+            size_t cn = (size_t)M.N[m] * D * (m == 4 ? FF / D : 1); // down: [D, FF] codes [N=D,K=FF]
+            int K = (m == 4) ? FF : D;
+            M.codes[m][i] = (int8_t*)p; p += (size_t)M.N[m] * K;
+            M.alpha[m][i] = (uint16_t*)p; p += (size_t)M.N[m] * 2;
+        }
+        M.ln[0][i] = (uint16_t*)p; p += D * 2;
+        M.ln[1][i] = (uint16_t*)p; p += D * 2;
+    }
+    M.embed = (uint16_t*)p; p += (size_t)M.vocab * D * 2;
+    M.rc = (float*)p; p += (size_t)M.maxc * (HD / 2) * 4;
+    M.rs = (float*)p; p += (size_t)M.maxc * (HD / 2) * 4;
+    M.lnf = (uint16_t*)p;
+    // план применений (луп 8..30 x3)
+    M.napps = 0;
+    for (int i = 0; i < M.layers; ++i) {
+        int rep = (i >= 8 && i < 31) ? 3 : 1;
+        for (int r = 0; r < rep; ++r) { M.plan[M.napps][0] = i; M.plan[M.napps][1] = r; M.napps++; }
+    }
+    // кэш + буферы
+    M.kc = aligned_alloc(64, (size_t)M.napps * M.kv * M.maxc * HD * 2);
+    M.vc = aligned_alloc(64, (size_t)M.napps * M.kv * M.maxc * HD * 2);
+    M.x    = aligned_alloc(64, D * 2);
+    M.hbuf = aligned_alloc(64, FF * 2);
+    M.q    = aligned_alloc(64, (M.heads + 2 * M.kv) * HD * 2);
+    M.k    = aligned_alloc(64, M.kv * HD * 2);
+    M.v    = aligned_alloc(64, M.kv * HD * 2);
+    M.attn = aligned_alloc(64, M.heads * HD * 2);
+    M.g    = aligned_alloc(64, FF * 2);
+    M.u    = aligned_alloc(64, FF * 2);
+    M.act  = aligned_alloc(64, FF * 2);
+    M.logits = aligned_alloc(64, M.vocab * 4);
+    return 0;
+}
+
+// rmsnorm: fp16 in/out, fp32 accum
+static void rmsnorm(const uint16_t* x, const uint16_t* w, int n, uint16_t* out) {
+    float ss = 0.f;
+    for (int i = 0; i < n; ++i) { float v = (float)*(const __fp16*)(x + i); ss += v * v; }
+    float s = 1.0f / sqrtf(ss / n + 1e-5f);
+    ((__fp16*)out)[0] = (__fp16)((float)*(const __fp16*)(x + 0) * s * (float)*(const __fp16*)(w + 0));
+    for (int i = 1; i < n; ++i)
+        ((__fp16*)out)[i] = (__fp16)((float)*(const __fp16*)(x + i) * s * (float)*(const __fp16*)(w + i));
+}
+
+// квант строки активаций в int8
+static float quant_row(const uint16_t* x, int n, int8_t* out) {
+    float mx = 0.f;
+    for (int i = 0; i < n; ++i) { float a = fabsf((float)*(const __fp16*)(x + i)); if (a > mx) mx = a; }
+    float sc = mx > 0 ? 127.0f / mx : 1.0f;
+    for (int i = 0; i < n; ++i) {
+        int qv = (int)lrintf((float)*(const __fp16*)(x + i) * sc);
+        out[i] = (int8_t)(qv > 127 ? 127 : (qv < -127 ? -127 : qv));
+    }
+    return sc;
+}
+
+// одиночный терн-матмул M=1 (однопоточная обвязка поверх векторного ядра)
+extern int tern_mm_i8(const int8_t*, const int8_t*, const uint16_t*, const float*, uint16_t*, int, int, int, int);
+extern int tern_mm(const uint16_t*, const int8_t*, const uint16_t*, uint16_t*, int, int, int, int);
+static int8_t xq[8192]; static float xsc[1];
+static int use_i8 = -1;
+static void ternmm1(const uint16_t* x, const int8_t* codes, const uint16_t* alpha, int K, int N, uint16_t* y) {
+    if (use_i8 < 0) use_i8 = getenv("T3_FP16MM") ? 0 : 1;
+    if (!use_i8) { tern_mm(x, codes, alpha, y, 1, K, N, MAXTHREADS); return; }
+    xsc[0] = quant_row(x, K, xq);
+    tern_mm_i8(xq, codes, alpha, xsc, y, 1, K, N, MAXTHREADS);
+}
+
+// rope для [T][H][HD]
+static void rope(uint16_t* xq_, int T, int H) {
+    int half = M.hd / 2;
+    for (int t = 0; t < T; ++t) {
+        const float* cs = M.rc + t * half; const float* sn = M.rs + t * half;
+        for (int h = 0; h < H; ++h) {
+            __fp16* row = (__fp16*)xq_ + ((size_t)t * H + h) * M.hd;
+            for (int i = 0; i < half; ++i) {
+                float a = row[i], b = row[i + half];
+                row[i] = (__fp16)(a * cs[i] - b * sn[i]);
+                row[i + half] = (__fp16)(b * cs[i] + a * sn[i]);
+            }
+        }
+    }
+}
+
+// attention для одного токена: q [heads][HD] fp16; k/v из кэша приложения app, длина T
+static void attn1(int app, const uint16_t* q, int T, int pos0, uint16_t* out) {
+    int HD = M.hd, HQ = M.heads / M.kv;
+    float sc = 1.0f / sqrtf((float)HD);
+    for (int h = 0; h < M.heads; ++h) {
+        const uint16_t* kh = M.kc + (((size_t)app * M.kv + h / HQ) * M.maxc) * HD;
+        const uint16_t* vh = M.vc + (((size_t)app * M.kv + h / HQ) * M.maxc) * HD;
+        float scores[8192];
+        for (int t = 0; t < T; ++t) {
+            float s = 0.f;
+            const __fp16* qr = (const __fp16*)q + (size_t)h * HD;
+            const __fp16* kr = (const __fp16*)kh + (size_t)t * HD;
+            for (int i = 0; i < HD; ++i) s += (float)qr[i] * (float)kr[i];
+            scores[t] = s * sc;
+        }
+        float mx = scores[0];
+        for (int t = 1; t < T; ++t) if (scores[t] > mx) mx = scores[t];
+        float sum = 0.f;
+        for (int t = 0; t < T; ++t) { scores[t] = expf(scores[t] - mx); sum += scores[t]; }
+        __fp16* orow = (__fp16*)out + (size_t)h * HD;
+        for (int i = 0; i < HD; ++i) orow[i] = (__fp16)0.f;
+        for (int t = 0; t < T; ++t) {
+            float w = scores[t] / sum;
+            const __fp16* vr = (const __fp16*)vh + (size_t)t * HD;
+            for (int i = 0; i < HD; ++i) orow[i] = (__fp16)((float)orow[i] + w * (float)vr[i]);
+        }
+    }
+}
+
+// применение одного блока к токену на позиции pos (T = pos+1)
+static void apply_app(int app, int pos) {
+    int L = M.plan[app][0];
+    int D = M.dim, HD = M.hd, FF = M.dff;
+    rmsnorm(M.x, M.ln[0][L], D, M.hbuf);
+    ternmm1(M.hbuf, M.codes[0][L], M.alpha[0][L], D, (M.heads + 2 * M.kv) * HD, M.q);
+    rope(M.q, 1, M.heads + M.kv);   // ТОЛЬКО q и k; v не ротируется
+    // split q/k/v в кэш
+    int qn = M.heads * HD, kn = M.kv * HD;
+    uint16_t* kcache = M.kc + ((size_t)app * M.kv * M.maxc) * HD;
+    uint16_t* vcache = M.vc + ((size_t)app * M.kv * M.maxc) * HD;
+    memcpy(kcache + (size_t)pos * kn, M.q + qn, kn * 2);
+    memcpy(vcache + (size_t)pos * kn, M.q + qn + kn, kn * 2);
+    // attention (q в начале M.q)
+    attn1(app, M.q, pos + 1, 0, M.attn);
+    // proj и residual
+    ternmm1(M.attn, M.codes[1][L], M.alpha[1][L], D, D, M.hbuf);
+    for (int i = 0; i < D; ++i) ((__fp16*)M.x)[i] = (__fp16)((float)*(const __fp16*)(M.x + i) + (float)*(const __fp16*)(M.hbuf + i));
+    rmsnorm(M.x, M.ln[1][L], D, M.hbuf);
+    ternmm1(M.hbuf, M.codes[2][L], M.alpha[2][L], D, FF, M.g);
+    ternmm1(M.hbuf, M.codes[3][L], M.alpha[3][L], D, FF, M.u);
+    for (int i = 0; i < FF; ++i) {
+        float gv = (float)*(const __fp16*)(M.g + i);
+        float sv = gv / (1.0f + expf(-gv));
+        ((__fp16*)M.act)[i] = (__fp16)(sv * (float)*(const __fp16*)(M.u + i));
+    }
+    ternmm1(M.act, M.codes[4][L], M.alpha[4][L], FF, D, M.hbuf);
+    for (int i = 0; i < D; ++i) ((__fp16*)M.x)[i] = (__fp16)((float)*(const __fp16*)(M.x + i) + (float)*(const __fp16*)(M.hbuf + i));
+}
+
+// прямой проход: ids [T] -> логиты последней позиции (prefill T>1, decode T=1)
+void t3_forward(const uint32_t* ids, int T) {
+    int D = M.dim;
+    for (int t = 0; t < T; ++t) {
+        memcpy(M.x, M.embed + (size_t)ids[t] * D, D * 2);
+        for (int a = 0; a < M.napps; ++a) apply_app(a, t);
+        if (t < T - 1) continue;   // промежуточные логиты не нужны
+        rmsnorm(M.x, M.lnf, D, M.hbuf);
+        head_logits(M.hbuf, M.logits, MAXTHREADS);
+    }
+}
+
+int t3_argmax(void) {
+    int bi = 0; float bv = M.logits[0];
+    for (int i = 1; i < M.vocab; ++i) if (M.logits[i] > bv) { bv = M.logits[i]; bi = i; }
+    return bi;
+}
+const float* t3_logits(void) { return M.logits; }
+
+// ---- head: logits[v] = dot(x, emb[v]) fp16, NEON 8-wide, потоки по vocab ----
+typedef struct { const uint16_t* x; const uint16_t* emb; float* out; int D, V, v0, v1; } headjob;
+static void* head_worker(void* arg) {
+    headjob* j = arg;
+    int D8 = j->D / 8;
+    for (int v = j->v0; v < j->v1; ++v) {
+        const __fp16* e = (const __fp16*)j->emb + (size_t)v * j->D;
+        const __fp16* x = (const __fp16*)j->x;
+        float32x4_t acc0 = vdupq_n_f32(0), acc1 = vdupq_n_f32(0);
+        for (int k = 0; k < D8; ++k) {
+            float16x8_t ev = vld1q_f16(e);
+            float16x8_t xv = vld1q_f16(x);
+            acc0 = vfmaq_f32(acc0, vcvt_f32_f16(vget_low_f16(ev)), vcvt_f32_f16(vget_low_f16(xv)));
+            acc1 = vfmaq_f32(acc1, vcvt_f32_f16(vget_high_f16(ev)), vcvt_f32_f16(vget_high_f16(xv)));
+            e += 8; x += 8;
+        }
+        float s = vaddvq_f32(acc0) + vaddvq_f32(acc1);
+        for (int k = D8 * 8; k < j->D; ++k)
+            s += (float)e[k - D8 * 8] * (float)((const __fp16*)j->x)[k];
+        j->out[v] = s;
+    }
+    return NULL;
+}
+static void head_logits(const uint16_t* x, float* logits, int nthreads) {
+    pthread_t th[MAXTHREADS]; headjob jobs[MAXTHREADS];
+    int per = (M.vocab + nthreads - 1) / nthreads, nt = 0;
+    for (int t = 0; t < nthreads; ++t) {
+        int v0 = t * per, v1 = v0 + per; if (v0 >= M.vocab) break; if (v1 > M.vocab) v1 = M.vocab;
+        jobs[nt] = (headjob){x, M.embed, logits, M.dim, M.vocab, v0, v1};
+        pthread_create(&th[nt], NULL, head_worker, &jobs[nt]); nt++;
+    }
+    for (int t = 0; t < nt; ++t) pthread_join(th[t], NULL);
+}
