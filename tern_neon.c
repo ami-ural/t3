@@ -101,7 +101,7 @@ static void* tern_i8_worker(void* arg) {
             int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
             int32x4_t acc2 = vdupq_n_s32(0), acc3 = vdupq_n_s32(0);
             int k16 = 0;
-            for (; k16 + 4 <= K16; k16 += 4) {   // unroll x4, 4 независимые цепочки
+            for (; k16 + 4 <= K16; k16 += 4) {   // unroll x4 — x8 проигрывает (спилы регистров)
                 acc0 = vdotq_s32(acc0, vld1q_s8(xrow),      vld1q_s8(c));
                 acc1 = vdotq_s32(acc1, vld1q_s8(xrow + 16), vld1q_s8(c + 16));
                 acc2 = vdotq_s32(acc2, vld1q_s8(xrow + 32), vld1q_s8(c + 32));
@@ -123,21 +123,52 @@ static void* tern_i8_worker(void* arg) {
     return NULL;
 }
 
+// ---- пул потоков: create/join один раз; работа через поколение задач ----
+static pthread_t pool[64];
+static job_i8_t pool_jobs[64];
+static int pool_n = 0, pool_ready = 0, pool_gen = 0;
+static pthread_mutex_t pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pool_cv = PTHREAD_COND_INITIALIZER, pool_done_cv = PTHREAD_COND_INITIALIZER;
+static int pool_done = 0;
+static void* pool_main(void* arg) {
+    int t = (int)(size_t)arg;
+    int seen = 0;
+    for (;;) {
+        pthread_mutex_lock(&pool_mu);
+        while (pool_gen == seen) pthread_cond_wait(&pool_cv, &pool_mu);
+        seen = pool_gen;
+        job_i8_t j = pool_jobs[t];
+        pthread_mutex_unlock(&pool_mu);
+        tern_i8_worker(&j);
+        pthread_mutex_lock(&pool_mu);
+        if (++pool_done == pool_n) pthread_cond_signal(&pool_done_cv);
+        pthread_mutex_unlock(&pool_mu);
+    }
+    return NULL;
+}
+static void pool_ensure(int nthreads) {
+    if (pool_ready) return;
+    for (int t = 0; t < nthreads; ++t)
+        pthread_create(&pool[t], NULL, pool_main, (void*)(size_t)t);
+    pool_n = nthreads; pool_ready = 1;
+}
 int tern_mm_i8(const int8_t* x, const int8_t* codes, const uint16_t* alpha,
                const float* xscale, uint16_t* y, int M, int K, int N, int nthreads) {
     if (nthreads < 1) nthreads = 1;
-    pthread_t th[64];
-    job_i8_t jobs[64];
+    pool_ensure(nthreads);
     int per = (N + nthreads - 1) / nthreads;
     int nt = 0;
+    pthread_mutex_lock(&pool_mu);
     for (int t = 0; t < nthreads && t < 64; ++t) {
         int n0 = t * per, n1 = n0 + per;
         if (n0 >= N) break;
         if (n1 > N) n1 = N;
-        jobs[nt] = (job_i8_t){x, codes, alpha, xscale, y, M, K, N, n0, n1};
-        pthread_create(&th[nt], NULL, tern_i8_worker, &jobs[nt]);
-        nt++;
+        pool_jobs[nt++] = (job_i8_t){x, codes, alpha, xscale, y, M, K, N, n0, n1};
     }
-    for (int t = 0; t < nt; ++t) pthread_join(th[t], NULL);
+    pool_n = nt; pool_done = 0;
+    pool_gen++;
+    pthread_cond_broadcast(&pool_cv);
+    while (pool_done < nt) pthread_cond_wait(&pool_done_cv, &pool_mu);
+    pthread_mutex_unlock(&pool_mu);
     return 0;
 }

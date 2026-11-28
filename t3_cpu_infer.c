@@ -10,6 +10,8 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
+#include <stdio.h>
 #include <stdio.h>
 
 #define MAXTHREADS 16
@@ -147,12 +149,18 @@ static void attn1(int app, const uint16_t* q, int T, int pos0, uint16_t* out) {
         const uint16_t* kh = M.kc + (((size_t)app * M.kv + h / HQ) * M.maxc) * HD;
         const uint16_t* vh = M.vc + (((size_t)app * M.kv + h / HQ) * M.maxc) * HD;
         float scores[8192];
+        const int HD8 = HD / 8;
+        const __fp16* qr = (const __fp16*)q + (size_t)h * HD;
         for (int t = 0; t < T; ++t) {
-            float s = 0.f;
-            const __fp16* qr = (const __fp16*)q + (size_t)h * HD;
             const __fp16* kr = (const __fp16*)kh + (size_t)t * HD;
-            for (int i = 0; i < HD; ++i) s += (float)qr[i] * (float)kr[i];
-            scores[t] = s * sc;
+            float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0);
+            for (int k = 0; k < HD8; ++k) {
+                float16x8_t qv = vld1q_f16(qr + k * 8);
+                float16x8_t kv = vld1q_f16(kr + k * 8);
+                a0 = vfmaq_f32(a0, vcvt_f32_f16(vget_low_f16(qv)), vcvt_f32_f16(vget_low_f16(kv)));
+                a1 = vfmaq_f32(a1, vcvt_f32_f16(vget_high_f16(qv)), vcvt_f32_f16(vget_high_f16(kv)));
+            }
+            scores[t] = (vaddvq_f32(a0) + vaddvq_f32(a1)) * sc;
         }
         float mx = scores[0];
         for (int t = 1; t < T; ++t) if (scores[t] > mx) mx = scores[t];
@@ -162,19 +170,34 @@ static void attn1(int app, const uint16_t* q, int T, int pos0, uint16_t* out) {
         for (int i = 0; i < HD; ++i) orow[i] = (__fp16)0.f;
         for (int t = 0; t < T; ++t) {
             float w = scores[t] / sum;
+            float32x4_t wv = vdupq_n_f32(w);
             const __fp16* vr = (const __fp16*)vh + (size_t)t * HD;
-            for (int i = 0; i < HD; ++i) orow[i] = (__fp16)((float)orow[i] + w * (float)vr[i]);
+            float32x4_t o0 = vcvt_f32_f16(vld1_f16((const __fp16*)orow));
+            float32x4_t o1 = vcvt_f32_f16(vld1_f16((const __fp16*)orow + 4));
+            float32x4_t o2 = vcvt_f32_f16(vld1_f16((const __fp16*)orow + 8));
+            float32x4_t o3 = vcvt_f32_f16(vld1_f16((const __fp16*)orow + 12));
+            o0 = vfmaq_f32(o0, wv, vcvt_f32_f16(vld1_f16(vr)));
+            o1 = vfmaq_f32(o1, wv, vcvt_f32_f16(vld1_f16(vr + 4)));
+            o2 = vfmaq_f32(o2, wv, vcvt_f32_f16(vld1_f16(vr + 8)));
+            o3 = vfmaq_f32(o3, wv, vcvt_f32_f16(vld1_f16(vr + 12)));
+            vst1_f16((__fp16*)orow, vcvt_f16_f32(o0));
+            vst1_f16((__fp16*)orow + 4, vcvt_f16_f32(o1));
+            vst1_f16((__fp16*)orow + 8, vcvt_f16_f32(o2));
+            vst1_f16((__fp16*)orow + 12, vcvt_f16_f32(o3));
         }
     }
 }
 
 // применение одного блока к токену на позиции pos (T = pos+1)
+static double acc_t[8]; static long acc_n = 0;
+static inline double now_s() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + 1e-9*ts.tv_nsec; }
+#define PROF(i, stmt) do { double t0_ = now_s(); stmt; acc_t[i] += now_s() - t0_; } while (0)
 static void apply_app(int app, int pos) {
     int L = M.plan[app][0];
     int D = M.dim, HD = M.hd, FF = M.dff;
-    rmsnorm(M.x, M.ln[0][L], D, M.hbuf);
-    ternmm1(M.hbuf, M.codes[0][L], M.alpha[0][L], D, (M.heads + 2 * M.kv) * HD, M.q);
-    rope(M.q, 1, M.heads + M.kv);   // ТОЛЬКО q и k; v не ротируется
+    PROF(0, rmsnorm(M.x, M.ln[0][L], D, M.hbuf));
+    PROF(1, ternmm1(M.hbuf, M.codes[0][L], M.alpha[0][L], D, (M.heads + 2 * M.kv) * HD, M.q));
+    PROF(2, rope(M.q, 1, M.heads + M.kv));   // ТОЛЬКО q и k; v не ротируется
     // split q/k/v в кэш
     int qn = M.heads * HD, kn = M.kv * HD;
     uint16_t* kcache = M.kc + ((size_t)app * M.kv * M.maxc) * HD;
@@ -182,13 +205,13 @@ static void apply_app(int app, int pos) {
     memcpy(kcache + (size_t)pos * kn, M.q + qn, kn * 2);
     memcpy(vcache + (size_t)pos * kn, M.q + qn + kn, kn * 2);
     // attention (q в начале M.q)
-    attn1(app, M.q, pos + 1, 0, M.attn);
+    PROF(3, attn1(app, M.q, pos + 1, 0, M.attn));
     // proj и residual
-    ternmm1(M.attn, M.codes[1][L], M.alpha[1][L], D, D, M.hbuf);
+    PROF(4, ternmm1(M.attn, M.codes[1][L], M.alpha[1][L], D, D, M.hbuf));
     for (int i = 0; i < D; ++i) ((__fp16*)M.x)[i] = (__fp16)((float)*(const __fp16*)(M.x + i) + (float)*(const __fp16*)(M.hbuf + i));
-    rmsnorm(M.x, M.ln[1][L], D, M.hbuf);
-    ternmm1(M.hbuf, M.codes[2][L], M.alpha[2][L], D, FF, M.g);
-    ternmm1(M.hbuf, M.codes[3][L], M.alpha[3][L], D, FF, M.u);
+    PROF(5, rmsnorm(M.x, M.ln[1][L], D, M.hbuf));
+    PROF(6, ternmm1(M.hbuf, M.codes[2][L], M.alpha[2][L], D, FF, M.g));
+    PROF(7, ternmm1(M.hbuf, M.codes[3][L], M.alpha[3][L], D, FF, M.u));
     for (int i = 0; i < FF; ++i) {
         float gv = (float)*(const __fp16*)(M.g + i);
         float sv = gv / (1.0f + expf(-gv));
@@ -207,9 +230,14 @@ void t3_forward(const uint32_t* ids, int T) {
         if (t < T - 1) continue;   // промежуточные логиты не нужны
         rmsnorm(M.x, M.lnf, D, M.hbuf);
         head_logits(M.hbuf, M.logits, MAXTHREADS);
+        acc_n++;
     }
 }
 
+void t3_prof_dump(void) {
+    const char* nm[8] = {"rmsnorm1", "qkv", "rope", "attn", "proj", "rmsnorm2", "gate", "up"};
+    for (int i = 0; i < 8; ++i) fprintf(stderr, "[prof] %-9s %8.2f мс/токен\n", nm[i], 1000.0 * acc_t[i] / (acc_n > 0 ? acc_n : 1));
+}
 int t3_argmax(void) {
     int bi = 0; float bv = M.logits[0];
     for (int i = 1; i < M.vocab; ++i) if (M.logits[i] > bv) { bv = M.logits[i]; bi = i; }
