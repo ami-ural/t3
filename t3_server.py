@@ -122,7 +122,8 @@ class H(BaseHTTPRequestHandler):
             ctx = (body.get("context") or "").strip()
             if not ctx:
                 return self._send(400, {"error": "empty context"})
-            act = think(ctx, max_tok=int(body.get("max_tokens", 160)))
+            # v1-сервер без KV-кэша: бюджет режем, чтобы уложиться в таймауты каркаса
+            act = think(ctx, max_tok=min(int(body.get("max_tokens", 160)), 128))
             self._send(200, act)
         elif self.path == "/domain":
             if body.get("unload"):

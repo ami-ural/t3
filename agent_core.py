@@ -131,7 +131,7 @@ class T3Model:
         req = {"context": context, "max_tokens": 512, "loop_passes": 3,
                "format": "json"}
         r = urllib.request.urlopen(f"http://{self.host}/think",
-                                   data=json.dumps(req).encode(), timeout=300)
+                                   data=json.dumps(req).encode(), timeout=600)
         return json.loads(r.read())
 
 class OllamaModel:
