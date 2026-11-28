@@ -177,7 +177,11 @@ def _rope_cs(pos, T, half=64):
 def _rope_apply(x, cs):
     cos, sin = cs
     half = x.shape[-1] // 2
-    x1, x2 = x[..., :half], x[..., half:]
+    # slice падает под shapeless (как и в qkv) — режем через gather
+    _i1 = mx.arange(0, half)
+    _i2 = mx.arange(half, 2 * half)
+    x1 = mx.take(x, _i1, axis=3)
+    x2 = mx.take(x, _i2, axis=3)
     return mx.concatenate([x1 * cos - x2 * sin, x1 * sin + x2 * cos], axis=-1)
 
 def _dout(x, d):
@@ -186,24 +190,40 @@ def _dout(x, d):
         b = b * d.M.astype(mx.float16)
     return (x @ d.A.astype(mx.float16)) @ b
 
-def _block_pure(b, x, kv_in, cs, dz):
+def _block_pure(b, x, kv_in, cs, dz, ws=None):
     """Функциональный вариант: kv_in (K,V) или None -> (out, new_kv). Для mx.compile."""
     T = x.shape[1]
     h = b.ln1(x)
-    qkv = b.qkv(h).reshape(1, T, -1, b.head_dim)
-    q = qkv[:, :, : b.heads]
-    k = qkv[:, :, b.heads: b.heads + b.kv_heads]
-    v = qkv[:, :, b.heads + b.kv_heads:]
+    if ws is None:
+        # горячий путь (некомпил): слитый qkv + slice — slice вне compile законен и быстрее
+        nh = b.heads + 2 * b.kv_heads
+        qkv = b.qkv(h).reshape(1, T, nh, b.head_dim)
+        q = qkv[:, :, : b.heads]
+        k = qkv[:, :, b.heads: b.heads + b.kv_heads]
+        v = qkv[:, :, b.heads + b.kv_heads:]
+    else:
+        Wq, Wk, Wv = ws
+        q = (h @ Wq).reshape(1, T, b.heads, b.head_dim)
+        k = (h @ Wk).reshape(1, T, b.kv_heads, b.head_dim)
+        v = (h @ Wv).reshape(1, T, b.kv_heads, b.head_dim)
     q, k = _rope_apply(q, cs), _rope_apply(k, cs)
     if kv_in is not None:
         k = mx.concatenate([kv_in[0], k], axis=1)
         v = mx.concatenate([kv_in[1], v], axis=1)
-    kk = mx.repeat(k, b.heads // b.kv_heads, axis=2)
-    vv = mx.repeat(v, b.heads // b.kv_heads, axis=2)
     if T == 1:
-        att = mx.fast.scaled_dot_product_attention(q.transpose(0, 2, 1, 3), kk.transpose(0, 2, 1, 3),
-                                                   vv.transpose(0, 2, 1, 3), scale=b.head_dim ** -0.5)
+        # GQA через reshape+expand (без repeat): единственный вариант, дружественный
+        # к mx.compile(shapeless) — fast-SDPA содержит RandomBits (dropout-путь), repeat ломает бисим.
+        # кэш здесь [1,T_kv,4,D] -> транспозиция в [1,4,T_kv,D] под GQA-разметку
+        kt = mx.transpose(k, (0, 2, 1, 3))
+        vt = mx.transpose(v, (0, 2, 1, 3))
+        qr = mx.reshape(q, (1, b.kv_heads, b.heads // b.kv_heads, 1, b.head_dim))
+        ke, ve = mx.expand_dims(kt, 2), mx.expand_dims(vt, 2)      # [1,4,1,T,D]
+        sc = (qr * (b.head_dim ** -0.5)) @ mx.transpose(ke, (0, 1, 2, 4, 3))
+        w = mx.softmax(sc.astype(mx.float32), axis=-1).astype(mx.float16)
+        att = mx.reshape(w @ ve, (1, b.heads, 1, b.head_dim))
     else:
+        kk = mx.repeat(k, b.heads // b.kv_heads, axis=2)
+        vv = mx.repeat(v, b.heads // b.kv_heads, axis=2)
         att = mx.fast.scaled_dot_product_attention(q.transpose(0, 2, 1, 3), kk.transpose(0, 2, 1, 3),
                                                    vv.transpose(0, 2, 1, 3),
                                                    scale=b.head_dim ** -0.5, mask="causal")
@@ -228,14 +248,24 @@ class KVSession:
         self.deltas = deltas
         self.T = 0
         self._step_c = None
-        self.compile_step = compile_step   # shapeless-компиляция: ЗАБЛОКИРОВАНА партиционером (см. журнал 28.11)
+        self.compile_step = compile_step   # shapeless-компиляция (обход slice-запрета: take/presplit)
+        # пред-сплит qkv — только для компилированного пути (gather-обход); иначе None
+        self.wsplit = {}
+        if compile_step:
+            for i, b in enumerate(model.blocks):
+                dq = b.heads * b.head_dim
+                dk = b.kv_heads * b.head_dim
+                self.wsplit[i] = (b.qkv.latent[:, :dq].astype(mx.float16),
+                                  b.qkv.latent[:, dq:dq + dk].astype(mx.float16),
+                                  b.qkv.latent[:, dq + dk:].astype(mx.float16))
 
     def _dz(self, phys):
         dzs = (self.deltas or {}).get(phys)
         return {m: dzs[m][0] for m in ("gate", "up", "down")} if dzs else None
 
     def _block(self, b, x, key, cs):
-        out, kv = _block_pure(b, x, self.cache.get(key), cs, self._dz(key[0]))
+        ws = self.wsplit[key[0]] if self.compile_step else None
+        out, kv = _block_pure(b, x, self.cache.get(key), cs, self._dz(key[0]), ws)
         self.cache[key] = kv
         return out
 
@@ -253,9 +283,9 @@ class KVSession:
         new_cache = []
         for j, key in enumerate(self.plan):
             x, kv = _block_pure(self.m.blocks[key[0]], x, (cache_list[2 * j], cache_list[2 * j + 1]),
-                                cs, self._dz(key[0]))
+                                cs, self._dz(key[0]), self.wsplit[key[0]])
             new_cache += [kv[0], kv[1]]
-        lg = (self.m.lnf(x)[:, -1] @ mx.transpose(self.m.head_w).astype(mx.float16)).astype(mx.float32)
+        lg = (mx.reshape(self.m.lnf(x), (x.shape[0], x.shape[2])) @ mx.transpose(self.m.head_w).astype(mx.float16)).astype(mx.float32)
         return lg, *new_cache
 
     def step(self, token):
@@ -266,7 +296,7 @@ class KVSession:
                 x = self._block(self.m.blocks[key[0]], x, key, cs)
             self.T += 1
             h = self.m.lnf(x)
-            return (h[:, -1] @ mx.transpose(self.m.head_w).astype(mx.float16)).astype(mx.float32)
+            return (mx.reshape(h, (h.shape[0], h.shape[2])) @ mx.transpose(self.m.head_w).astype(mx.float16)).astype(mx.float32)
         if self._step_c is None:
             self._step_c = mx.compile(self._step_fn, shapeless=True)
         cs = _rope_cs(self.T, 1)
