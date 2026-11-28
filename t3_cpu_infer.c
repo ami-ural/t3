@@ -126,6 +126,22 @@ static void rope_prefill(uint16_t* xq_, int T, int base) {
     }
 }
 
+// M-параллельный матмул с выбором пути: int8 (быстрый) или fp16 (точный, для паритета с MLX)
+extern int tern_mm(const uint16_t*, const int8_t*, const uint16_t*, uint16_t*, int, int, int, int);
+extern int tern_mm_i8(const int8_t*, const int8_t*, const uint16_t*, const float*, uint16_t*, int, int, int, int);
+static float quant_row(const uint16_t*, int, int8_t*);
+static int use_i8_m = -1;
+static void ternmm_m(const uint16_t* x, const int8_t* codes, const uint16_t* alpha,
+                     int K, int N, uint16_t* y, int M) {
+    if (use_i8_m < 0) use_i8_m = getenv("T3_FP16MM") ? 0 : 1;
+    if (!use_i8_m) { tern_mm(x, codes, alpha, y, M, K, N, MAXTHREADS); return; }
+    for (int m = 0; m < M; ++m) {
+        float sc = quant_row(x + (size_t)m * K, K, xqm + (size_t)m * K);
+        xscm[m] = sc;
+    }
+    tern_mm_i8(xqm, codes, alpha, xscm, y, M, K, N, MAXTHREADS);
+}
+
 // прямые объявления (определения ниже)
 static void rmsnorm(const uint16_t*, const uint16_t*, int, uint16_t*);
 static float quant_row(const uint16_t*, int, int8_t*);
@@ -133,6 +149,7 @@ static void attn1(int, const uint16_t*, int, int, uint16_t*);
 static void rope(uint16_t*, int, int, int);
 static void apply_app(int, int);
 extern int tern_mm_i8(const int8_t*, const int8_t*, const uint16_t*, const float*, uint16_t*, int, int, int, int);
+extern int tern_mm(const uint16_t*, const int8_t*, const uint16_t*, uint16_t*, int, int, int, int);
 
 static void p_ensure(int T) {
     if (T <= P_MAX) return;
@@ -204,8 +221,7 @@ static void t3_prefill_base(const uint32_t* ids, int T, int napps_lim, int base)
     for (int a = 0; a < na; ++a) {
         const int L = M.plan[a][0];
         rmsnorm_m(xm, M.ln[0][L], T, D, hm);
-        quant_mat(hm, T, D, xqm, xscm);
-        tern_mm_i8(xqm, M.codes[0][L], M.alpha[0][L], xscm, qm, T, D, QN, MAXTHREADS);
+        ternmm_m(hm, M.codes[0][L], M.alpha[0][L], D, QN, qm, T);
         rope_prefill(qm, T, base);
         uint16_t* kcache = M.kc + ((size_t)a * M.kv * M.maxc) * M.hd;
         uint16_t* vcache = M.vc + ((size_t)a * M.kv * M.maxc) * M.hd;
@@ -214,13 +230,11 @@ static void t3_prefill_base(const uint32_t* ids, int T, int napps_lim, int base)
             memcpy(vcache + (size_t)(base + t) * kn, qm + (size_t)t * QN + qn + kn, kn * 2);
         }
         attn_prefill(a, qm, T, base, attnm);
-        quant_mat(attnm, T, D, xqm, xscm);
-        tern_mm_i8(xqm, M.codes[1][L], M.alpha[1][L], xscm, hm, T, D, D, MAXTHREADS);
+        ternmm_m(attnm, M.codes[1][L], M.alpha[1][L], D, D, hm, T);
         add_m(xm, hm, T, D);
         rmsnorm_m(xm, M.ln[1][L], T, D, hm);
-        quant_mat(hm, T, D, xqm, xscm);
-        tern_mm_i8(xqm, M.codes[2][L], M.alpha[2][L], xscm, gm, T, D, FF, MAXTHREADS);
-        tern_mm_i8(xqm, M.codes[3][L], M.alpha[3][L], xscm, um, T, D, FF, MAXTHREADS);
+        ternmm_m(hm, M.codes[2][L], M.alpha[2][L], D, FF, gm, T);
+        ternmm_m(hm, M.codes[3][L], M.alpha[3][L], D, FF, um, T);
         if (cap_on && L >= 15 && L < 29) {
             for (int t = 0; t < T; ++t) {
                 cap_apply(&CAP[L][0], hm + (size_t)t * D, D, FF, gm + (size_t)t * FF);
@@ -228,8 +242,7 @@ static void t3_prefill_base(const uint32_t* ids, int T, int napps_lim, int base)
             }
         }
         silu_mul_m(gm, um, T, FF, actm);
-        quant_mat(actm, T, FF, xqm, xscm);
-        tern_mm_i8(xqm, M.codes[4][L], M.alpha[4][L], xscm, hm, T, FF, D, MAXTHREADS);
+        ternmm_m(actm, M.codes[4][L], M.alpha[4][L], FF, D, hm, T);
         if (cap_on && L >= 15 && L < 29)
             for (int t = 0; t < T; ++t) cap_apply(&CAP[L][2], actm + (size_t)t * FF, FF, D, hm + (size_t)t * D);
         add_m(xm, hm, T, D);
@@ -482,6 +495,10 @@ void t3_dbg_buf(int which, const char* path) {
     if (which == 4) { src = attnm; n = D * P_MAX; }
     if (which == 5) { src = hm; n = D * P_MAX; }  // prefill: hm
     if (which == 6) { src = M.hbuf; n = D; }      // decode: hbuf
+    if (which == 7) { src = gm; n = FF * P_MAX; } // prefill: gate
+    if (which == 8) { src = um; n = FF * P_MAX; } // prefill: up
+    if (which == 9) { src = actm; n = FF * P_MAX; }// prefill: silu(g)*u
+    if (which == 10) { src = xm; n = D * P_MAX; } // prefill: x после блока
     FILE* f = fopen(path, "wb"); if (!f) return;
     fwrite(src, 2, n, f); fclose(f);
 }
