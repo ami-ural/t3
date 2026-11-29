@@ -7,9 +7,10 @@
 #   POST /domain  {"name": "..."} / {"unload": true}
 import json, os, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import delta_lab as dl
 import domains as dm
 import store_search
+
+BASE = os.path.dirname(os.path.abspath(__file__))
 from t3_engine import FETCH, FETCH_END, EOS
 import numpy as np
 from t3_engines import make_engine
@@ -38,14 +39,14 @@ def answer(question, guided=True, max_tok=200, temp=0.0, top_k=0):
         if hits:
             did, score, dpath = hits[0]
             with STATE["lock"]:
-                eng.swap(os.path.join(dl.BASE, dpath))
+                eng.swap(os.path.join(BASE, dpath))
             active = did
             provenance.append({"query": question, "domain": did, "score": round(score, 2), "guided": True})
             card = STATE["registry"].get(did) or {}
             store = card.get("store")
             if store:
                 try:
-                    ch = store_search.search(os.path.join(dl.BASE, store), question, topk=1)
+                    ch = store_search.search(os.path.join(BASE, store), question, topk=1)
                     if ch:
                         inj = tok.encode(f"\n\n[источник {ch[0]['cid']}]: {ch[0]['raw']}\n\nОтвет: ").ids
                         ids0 = ids0 + inj
@@ -71,7 +72,7 @@ def answer(question, guided=True, max_tok=200, temp=0.0, top_k=0):
                 did, score, dpath = hits[0]
                 if active != did:
                     with STATE["lock"]:
-                        eng.swap(os.path.join(dl.BASE, dpath))   # внутри: ре-префилл под капсулой
+                        eng.swap(os.path.join(BASE, dpath))   # внутри: ре-префилл под капсулой
                     active = did
                 provenance.append({"query": query, "domain": did, "score": round(score, 2)})
             continue
