@@ -24,9 +24,10 @@ p.add_argument("--n5",    type=int, default=1450000)  # P5 литература 
 p.add_argument("--n6",    type=int, default=62000)    # P6 диалоги (gm, весь запас)
 p.add_argument("--lit-step", type=int, default=150)
 p.add_argument("--seed", type=int, default=23)
+p.add_argument("--append", action="store_true", help="дописать в существующий пул (добивка до 3 млрд), не перезаписывать")
 a = p.parse_args()
 os.makedirs(a.out, exist_ok=True)
-rng = random.Random(a.seed)
+rng = random.Random(a.seed + (777 if a.append else 0))
 
 tok = Tokenizer.from_file(f"{T3}/tokenizers/bpe_117k/tokenizer.json")
 FETCH, FETCH_E, MEMORY, MEMORY_E, SEP, EMPTY = 3, 4, 5, 6, 7, 8
@@ -48,11 +49,20 @@ def cyr_frac(s):
 
 class Emitter:
     def __init__(self):
-        self.ids = open(f"{a.out}/traces.ids", "wb")
-        self.sizes = open(f"{a.out}/traces.sizes", "wb")
-        self.meta = open(f"{a.out}/traces.meta.jsonl", "w")
+        mode = "ab" if a.append else "wb"
+        self.ids = open(f"{a.out}/traces.ids", mode)
+        self.sizes = open(f"{a.out}/traces.sizes", mode)
+        self.meta = open(f"{a.out}/traces.meta.jsonl", "a" if a.append else "w")
         self.n = 0
         self.tok_total = 0
+        # в append-режиме tid продолжают нумерацию пула
+        self.base_tid = 0
+        if a.append:
+            try:
+                with open(f"{a.out}/traces.meta.jsonl", encoding="utf-8") as mf:
+                    for _ in mf: self.base_tid += 1
+            except FileNotFoundError:
+                pass
     def emit(self, pattern, pieces, meta):
         stream = []
         for pc in pieces:
@@ -61,7 +71,7 @@ class Emitter:
         arr = np.asarray(stream, dtype=np.uint32)
         self.ids.write(arr.tobytes())
         self.sizes.write(np.int32(arr.size).tobytes())
-        meta = {"tid": self.n, "pattern": pattern, **meta}
+        meta = {"tid": (self.base_tid + self.n), "pattern": pattern, **meta}
         self.meta.write(json.dumps(meta, ensure_ascii=False) + "\n")
         self.n += 1
         self.tok_total += arr.size
