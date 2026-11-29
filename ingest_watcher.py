@@ -51,7 +51,8 @@ def extract_texts(path):
         return [open(path, encoding="utf-8", errors="ignore").read()]
     raise ValueError(f"неподдерживаемый формат: {path}")
 
-def process(path):
+def process(path, data_dir=None):
+    dd = data_dir or T3
     name = os.path.basename(path)
     stem = re.sub(r"[^\w]+", "_", name)[:40]
     texts = extract_texts(path)
@@ -64,25 +65,26 @@ def process(path):
         seen.add(h); kept.append(t)
     if not kept:
         raise ValueError("после фильтра не осталось документов")
-    raw = f"{T3}/data/corpus_add/ingested_{stem}.jsonl"
+    raw = f"{dd}/data/corpus_add/ingested_{stem}.jsonl"
     with open(raw, "w", encoding="utf-8") as f:
         for t in kept:
             f.write(json.dumps({"text": t}, ensure_ascii=False) + "\n")
-    store = f"{T3}/data/store/ingest_{stem}"
+    store = f"{dd}/data/store/ingest_{stem}"
     subprocess.run([PY, f"{T3}/storage.py", "--in", raw, "--out", store], check=True,
                    cwd=T3, capture_output=True)
     subprocess.run([PY, f"{T3}/index.py", "--store", store], check=True,
                    cwd=T3, capture_output=True)
     meta = json.load(open(f"{store}/manifest.json"))
-    man = json.load(open(DOMAINS)) if os.path.exists(DOMAINS) else {}
+    dom_path = f"{dd}/data/store/domains.json"
+    man = json.load(open(dom_path)) if os.path.exists(dom_path) else {}
     man[stem] = {"store": os.path.basename(store), "src": name, "docs": meta.get("docs"),
                  "chunks": meta.get("chunks"), "tokens": meta.get("tokens"),
                  "added": time.strftime("%F %T")}
-    json.dump(man, open(DOMAINS, "w"), ensure_ascii=False, indent=1)
-    os.rename(path, f"{DONE}/{name}")
+    json.dump(man, open(dom_path, "w"), ensure_ascii=False, indent=1)
+    os.rename(path, f"{DONE}/{name}") if not data_dir else None
     line = (f"[{time.strftime('%F %T')}] ИНЖЕСТ (Б6): {name} -> store {os.path.basename(store)}: "
             f"{meta.get('docs')} док, {meta.get('chunks')} чанков, {meta.get('tokens')} ток. Домен зарегистрирован.")
-    with open(f"{T3}/Журнал.md", "a") as j: j.write(line + "\n")
+    (open(f"{T3}/Журнал.md", "a").write(line + "\n") if not data_dir else None)
     print(line, flush=True)
 
 def main():
