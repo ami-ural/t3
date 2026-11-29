@@ -11,6 +11,9 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 EXP = f"{BASE}/checkpoints/t3_v2/ternary_export.npz"
 TOKJ = f"{BASE}/tokenizers/bpe_117k/tokenizer.json"
 OUT = sys.argv[1] if len(sys.argv) > 1 else f"{BASE}/checkpoints/t3_v2/t3.gguf"
+PASSES = int(sys.argv[2]) if len(sys.argv) > 2 else 3   # 1 = однопроходный GGUF для диагностики паритета
+# глубина для бисекта (env): T3_NL физических блоков, T3_Z0/T3_Z1 границы луп-зоны
+NL_ENV = int(os.environ.get("T3_NL", "38"))
 
 D, H, KV, HD, FF, L, V = 2560, 20, 4, 128, 7168, 38, 120000
 assert D == H * HD
@@ -35,11 +38,11 @@ def main():
                 return np.asarray(z["w|" + c])
         raise KeyError(k)
 
-    w = GGUFWriter(OUT, arch="t3")
+    w = GGUFWriter(OUT, arch=os.environ.get("T3_ARCH", "t3"))
     w.add_context_length(4096)
     w.add_embedding_length(D)
-    w.add_block_count(38)
-    w.add_uint32("t3.loop.z0", 8); w.add_uint32("t3.loop.z1", 31); w.add_uint32("t3.loop.passes", 3)
+    w.add_block_count(NL_ENV)
+    w.add_uint32("t3.loop.z0", 8); w.add_uint32("t3.loop.z1", 30); w.add_uint32("t3.loop.passes", PASSES)
     w.add_uint32("t3.capsule.z0", 15); w.add_uint32("t3.capsule.z1", 29); w.add_uint32("t3.capsule.rank", 16)
     w.add_feed_forward_length(FF)
     w.add_head_count(H)
@@ -56,7 +59,7 @@ def main():
         a = np.ascontiguousarray(arr.T).astype(np.float32)
         w.add_tensor(name, a, raw_shape=a.shape, raw_dtype=GGMLQuantizationType.F32)
 
-    NL = 38
+    NL = NL_ENV
     for b in range(NL):
         pre = f"blocks.{b}"
         qkv = get(f"{pre}.qkv.latent")            # npz [in=2560, out=3584]
@@ -75,7 +78,13 @@ def main():
     a = np.ascontiguousarray(emb).astype(np.float16)
     w.add_tensor("token_embd.weight", a, raw_shape=a.shape, raw_dtype=GGMLQuantizationType.F16)
     add_f32("output_norm.weight", get("lnf.weight"))
-    # output.weight не пишем — llama.cpp тайпит к token_embd
+    # ГОЛОВА НЕ TIED: при обучении head_w (свободная матрица) разошлась с embed на первом
+    # же шаге оптимизатора (алиас в __init__ + load_weights по двум ключам = два объекта).
+    # Экспорт обязан писать output.weight, иначе ggml считает tied-модель — другую модель.
+    head = get("head_w")
+    # ориентация как у token_embd: (vocab, dim); загрузчик сам развернёт в {dim, vocab}
+    ah = np.ascontiguousarray(head).astype(np.float16)
+    w.add_tensor("output.weight", ah, raw_shape=ah.shape, raw_dtype=GGMLQuantizationType.F16)
 
     # ---- токенизатор ----
     tj = json.load(open(TOKJ))

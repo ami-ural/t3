@@ -29,10 +29,11 @@ void llama_model_t3::load_arch_hparams(llama_model_loader & ml) {
     n_phys_layers = n_phys;
     hparams.n_layer_all = z0 + (z1 - z0) * passes + (n_phys - z1);
 
-    // логический слой -> физический (нужен для per-layer массивов и кэша)
+    // логический слой -> физический. Луп БЛОК-МАЖОРНЫЙ как в train_t3.py:
+    // блок 8 применяется passes раз подряд, потом блок 9 и т.д. (не pass-major!)
     auto phys_of = [&](uint32_t il) -> uint32_t {
         if (il < z0) return il;
-        if (il < z0 + (z1 - z0) * passes) return z0 + (il - z0) % (z1 - z0);
+        if (il < z0 + (z1 - z0) * passes) return z0 + (il - z0) / passes;
         return z1 + (il - (z0 + (z1 - z0) * passes));
     };
 
@@ -120,17 +121,20 @@ int32_t llama_model_t3::capsule_load(const std::string & path) {
                 !rd(pk_b.data(), pk_b.size()) || !rd(al_b.data(), N*2)) { fclose(f); capsule_clear(); return -4; }
 
             // A {K, r}: a[k,j] = alpha_A[j] * code[j,k];  B {r, N}: b[j,n] = alpha_B[n] * code[j,n]
-            ggml_tensor * A = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, K, r);
-            ggml_tensor * B = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, r, N);
+            // F32 (не F16): staging ниже в float и ggml_backend_tensor_set копирует сырые байты без конверсии
+            ggml_tensor * A = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, r);
+            ggml_tensor * B = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, N);
             cap.a[z][mat] = A; cap.b[z][mat] = B;
 
             std::vector<float> fa((size_t)K * r), fb((size_t)r * N);
+            // ggml-раскладка: у тензора {K, r} ось K быстрейшая -> индекс k + j*K;
+            // у {r, N} быстрейшая r -> j + n*r. tensor_set копирует байты как есть.
             for (int64_t j = 0; j < r; ++j) {
                 const float aa = t3_h2f(al_a[j]);
                 for (int64_t k = 0; k < K; ++k)
-                    fa[(size_t)k * r + j] = aa * (float)((pk_a[(size_t)j * (K/4) + k/4] >> (2*(k&3))) & 3) - 1.0f;
+                    fa[(size_t)k + (size_t)j * K] = aa * ((float)((pk_a[(size_t)j * (K/4) + k/4] >> (2*(k&3))) & 3) - 1.0f);
                 for (int64_t n = 0; n < N; ++n)
-                    fb[(size_t)j * N + n] = t3_h2f(al_b[n]) * (float)((pk_b[(size_t)j * (N/4) + n/4] >> (2*(n&3))) & 3) - 1.0f;
+                    fb[(size_t)j + (size_t)n * r] = t3_h2f(al_b[n]) * ((float)((pk_b[(size_t)j * (N/4) + n/4] >> (2*(n&3))) & 3) - 1.0f);
             }
             staging[A] = std::move(fa);
             staging[B] = std::move(fb);
@@ -143,6 +147,15 @@ int32_t llama_model_t3::capsule_load(const std::string & path) {
     cap.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(dev)));
     if (!cap.buf) { capsule_clear(); return -5; }
     for (auto & kv : staging) ggml_backend_tensor_set(kv.first, kv.second.data(), 0, ggml_nbytes(kv.first));
+    // диагностика: прочитать обратно первые значения A первого слота
+    {
+        float dbg[4] = {0};
+        ggml_backend_tensor_get(cap.a[capsule_z0][0], dbg, 0, sizeof(dbg));
+        fprintf(stderr, "[capsule] A(layer%d,mat0)[0..3] = %.6f %.6f %.6f %.6f | staging %.6f %.6f %.6f %.6f\n",
+                capsule_z0, dbg[0], dbg[1], dbg[2], dbg[3],
+                staging[cap.a[capsule_z0][0]][0], staging[cap.a[capsule_z0][0]][1],
+                staging[cap.a[capsule_z0][0]][2], staging[cap.a[capsule_z0][0]][3]);
+    }
     cap.active = true;
     cap.domain = path;
     return 0;
@@ -185,15 +198,17 @@ llama_model_t3::graph<embed>::graph(const llm_graph_params & params) : llm_graph
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f/sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+
     const uint32_t z0 = m.loop_z0, z1 = m.loop_z1, passes = m.loop_passes;
 
     for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
-        // физический слой: луп-зона маппится на (z0..z1), хвосты 1:1
+        // физический слой: луп-зона БЛОК-МАЖОРНО (как train_t3.py): блок 8 х passes подряд, затем 9...
         uint32_t phys;
         if (il < z0) {
             phys = il;
         } else if (il < z0 + (z1 - z0) * passes) {
-            phys = z0 + (il - z0) % (z1 - z0);
+            phys = z0 + (il - z0) / passes;
         } else {
             phys = z1 + (il - (z0 + (z1 - z0) * passes));
         }
@@ -214,6 +229,13 @@ llama_model_t3::graph<embed>::graph(const llm_graph_params & params) : llm_graph
             Kcur = build_rope(Kcur, inp_pos, il);
             cur = build_attn(inp_attn, L.wo, NULL, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             cb(cur, "attn_out", il);
+        }
+
+        // как в llama: на последнем логическом слое граф считает только выходные токены
+        // (иначе t_logits = {vocab, n_tokens} и generic код читает колонку 0 вместо последней)
+        if (il == hparams.n_layer_all - 1 && inp_out_ids) {
+            cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
+            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
