@@ -11,7 +11,7 @@
  "lr": 0.0003,
  "optimizer": "adamw",
  "data_seed": 20261116,
- "note": "Т-3 v2: честный старт (казуальная маска SDPA), чистый корпус 26B, без fineweb/ru_lang",
+ "note": "Т-3 v2 + Политика обучения 30.11: полосы 35/20/35/10, весь поток из traces_v3, динамический сдвиг на 0.7 графика",
  "outdir": "/Users/roman/проекты/t3/checkpoints/t3_v2",
  "ckpt_every_layer": 2,
  "schedule": "wsd",
@@ -22,6 +22,7 @@
   30
  ],
  "loop_frac": 0.96,
- "traces_dir": "data/traces_v2",
- "fetch_share": 0.1
+ "traces_dir": "data/traces_v3",
+ "fetch_share": 1.0,
+ "band_shift_frac": 0.7
 }

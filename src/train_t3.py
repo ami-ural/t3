@@ -329,15 +329,34 @@ class ShardsData:
             self.tr_ids = np.memmap(f"{td}/traces.ids", dtype=np.uint32, mode="r")
             self.n_tr = len(sizes)
             print(f"fetch-полоса: {self.n_tr} трасс, share={self.fetch_share}", flush=True)
+            # полосы данных (Политика обучения Т-3): pattern -> band (1=логика, 2=трассы, 3=лит-ра, 4=диалоги)
+            self.band_idx = [[] for _ in range(4)]
+            P2B = {1: 0, 2: 1, 3: 1, 4: 1, 5: 2, 6: 3}
+            for pos, line in enumerate(open(f"{td}/traces.meta.jsonl", encoding="utf-8")):
+                self.band_idx[P2B.get(json.loads(line).get("pattern"), 2)].append(pos)
+            self.band_idx = [np.asarray(x, dtype=np.int64) for x in self.band_idx]
+            self.band_w = ((0.35, 0.20, 0.35, 0.10), (0.35, 0.25, 0.20, 0.20))  # каркас -> полировка
+            self.band_frac = float(cfg.get("band_shift_frac", 0.7))
+            print("полосы (трасс):", [len(x) for x in self.band_idx], flush=True)
     def _shard(self, sh):
         if sh not in self._meta:
             self._meta = {sh: json.load(open(sh[:-4] + ".json"))}  # кэш 1 шарда
         return self._meta[sh]
+    def _pick_trace(self):
+        # равномерный сэмплинг или взвешенный по полосам с интерполяцией на последней трети (state/TOTAL — глобальные)
+        if getattr(self, "band_idx", None):
+            w1, w2 = self.band_w
+            f = min(1.0, state["step"] / max(1, int(TOTAL * self.band_frac)))
+            w = [w1[k] + (w2[k] - w1[k]) * f for k in range(4)]
+            b = self.rng.choices(range(4), weights=w, k=1)[0]
+            if len(self.band_idx[b]):
+                return int(self.band_idx[b][self.rng.randrange(len(self.band_idx[b]))])
+        return self.rng.randrange(self.n_tr)
     def _trace_row(self, ctx):
         # упаковка НЕСКОЛЬКИХ трасс в окно (без паддинга НУЛЯМИ — иначе 92% окна = <|bos|>)
         parts, total = [], 0
         while total < ctx:
-            i = self.rng.randrange(self.n_tr)
+            i = self._pick_trace()
             seg = np.asarray(self.tr_ids[self.tr_off[i]: self.tr_off[i + 1]])
             parts.append(seg); total += len(seg)
         return np.concatenate(parts)[:ctx]
