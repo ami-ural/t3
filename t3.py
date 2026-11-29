@@ -82,8 +82,16 @@ def cmd_ingest(a):
             print(f"ОШИБКА {p}: {e}", file=sys.stderr)
 
 
+def _frozen():
+    return not os.path.exists(os.path.join(T3, "bake_queue.py"))
+
 def cmd_bake(a):
     import subprocess
+    if _frozen():
+        print("bake требует GPU+MLX окружения (обучение дельты).\n"
+              "Запеките на машине с исходниками: python bake_queue.py --store ... --domain ...\n"
+              "Готовую капсулу положите в <data-dir>/deltas/ — рантайм подхватит.", file=sys.stderr)
+        sys.exit(2)
     dd = data_dir(a.data_dir)
     cmd = ["/Users/roman/Резонанс/.venv312/bin/python", f"{T3}/bake_queue.py",
            "--store", a.store if os.path.isabs(a.store) else f"{dd}/data/store/{a.store}",

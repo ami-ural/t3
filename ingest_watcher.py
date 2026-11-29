@@ -70,10 +70,10 @@ def process(path, data_dir=None):
         for t in kept:
             f.write(json.dumps({"text": t}, ensure_ascii=False) + "\n")
     store = f"{dd}/data/store/ingest_{stem}"
-    subprocess.run([PY, f"{T3}/storage.py", "--in", raw, "--out", store], check=True,
-                   cwd=T3, capture_output=True)
-    subprocess.run([PY, f"{T3}/index.py", "--store", store], check=True,
-                   cwd=T3, capture_output=True)
+    from storage import build_store
+    from index import build_index
+    build_store(raw, store)
+    build_index(store)
     meta = json.load(open(f"{store}/manifest.json"))
     dom_path = f"{dd}/data/store/domains.json"
     man = json.load(open(dom_path)) if os.path.exists(dom_path) else {}
