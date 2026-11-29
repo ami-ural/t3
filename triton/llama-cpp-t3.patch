@@ -1,3 +1,31 @@
+diff --git a/examples/CMakeLists.txt b/examples/CMakeLists.txt
+index 39f802d..09630e3 100644
+--- a/examples/CMakeLists.txt
++++ b/examples/CMakeLists.txt
+@@ -28,6 +28,7 @@ else()
+     add_subdirectory(passkey)
+     add_subdirectory(retrieval)
+     add_subdirectory(simple)
++    add_subdirectory(triton-server)
+     add_subdirectory(simple-chat)
+     add_subdirectory(speculative)
+     add_subdirectory(speculative-simple)
+diff --git a/include/llama.h b/include/llama.h
+index 9cc17a8..364c8a7 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -765,6 +765,11 @@ extern "C" {
+     // to an n_embd x n_layers buffer starting from layer 1.
+     // il_start and il_end are the layer range the vector should apply to (both inclusive)
+     // See llama_control_vector_load in common to load a control vector.
++    // Т-3: нативные тернарные капсулы (T3CAP02). Загрузка/выгрузка доменного слоя.
++    // Применяются в графе t3 (слои capsule_z0..z1, все проходы лупа). 0 = ок.
++    LLAMA_API int32_t llama_t3_capsule_load(struct llama_model * model, const char * path);
++    LLAMA_API void    llama_t3_capsule_clear(struct llama_model * model);
++
+     LLAMA_API int32_t llama_set_adapter_cvec(
+             struct llama_context * ctx,
+                      const float * data,
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
 index fe0b808..7112219 100644
 --- a/src/llama-arch.cpp
@@ -22,8 +50,25 @@ index 305aae2..f6d0f90 100644
      LLM_ARCH_LLAMA,
      LLM_ARCH_LLAMA4,
      LLM_ARCH_DECI,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 35308bf..b61407d 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2921,6 +2921,12 @@ uint32_t llama_context::graph_max_nodes() const {
+         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+     }
+ 
++    // T3: нативные капсулы добавляют узлы в граф (mul_mat + add per mat per pass)
++    if (model.arch == LLM_ARCH_T3) {
++        const auto & h = model.hparams;
++        res += 64u * h.n_layer_all; // с запасом: 3 mats * ~6 узлов * проходы лупа
++    }
++
+     if (cparams.training) {
+         res *= 4;
+     }
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index f06ea2e..acc26c0 100644
+index f06ea2e..bb4a6b6 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -45,6 +45,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
@@ -53,7 +98,25 @@ index f06ea2e..acc26c0 100644
                                  nullptr);
                      }
                  }
-@@ -3836,6 +3838,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+@@ -3739,6 +3741,17 @@ const char * llama_model_decision_label(const struct llama_model * model, uint32
+     return nullptr;
+ }
+ 
++int32_t llama_t3_capsule_load(struct llama_model * model, const char * path) {
++    if (model->arch != LLM_ARCH_T3) return -100;
++    auto * m = static_cast<llama_model_t3 *>(model);
++    return m->capsule_load(path ? path : "");
++}
++
++void llama_t3_capsule_clear(struct llama_model * model) {
++    if (model->arch != LLM_ARCH_T3) return;
++    static_cast<llama_model_t3 *>(model)->capsule_clear();
++}
++
+ llama_rope_type llama_model_rope_type(const llama_model * model) {
+     switch (model->arch) {
+         // these models do not use RoPE
+@@ -3836,6 +3849,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
          case LLM_ARCH_HY_V4_FLASH:
              return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_IMROPE : LLAMA_ROPE_TYPE_NORM;
  
@@ -62,10 +125,17 @@ index f06ea2e..acc26c0 100644
          case LLM_ARCH_FALCON:
          case LLM_ARCH_FALCON_H1:
 diff --git a/src/models/models.h b/src/models/models.h
-index 128722e..104217a 100644
+index 128722e..e3fddec 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -182,6 +182,24 @@ struct llama_model_llama : public llama_model_base {
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "ggml-cpp.h"
+ #include "llama-model.h"
+ #include "llama-graph.h"
+ #include "llama-model-loader.h"
+@@ -182,6 +183,41 @@ struct llama_model_llama : public llama_model_base {
      std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
  };
  
@@ -78,6 +148,23 @@ index 128722e..104217a 100644
 +    uint32_t loop_z0 = 8, loop_z1 = 30, loop_passes = 3;
 +    uint32_t capsule_z0 = 15, capsule_z1 = 28, capsule_rank = 16;
 +    uint32_t n_phys_layers = 38; // физические веса (block_count из файла)
++
++    // ---- нативные тернарные капсулы (T3CAP02, 2 бита на диске) ----
++    // Раскладка per (z в [capsule_z0,capsule_z1), mat 0=gate 1=up 2=down):
++    //   cap_a[z][mat] — ggml тензор {K, rank} f16, alpha_A вшита в строки
++    //   cap_b[z][mat] — ggml тензор {rank, N} f16, alpha_B вшита в столбцы
++    // Применение в графе: y += cap_b @ (cap_a @ x)  (два mul_mat + add)
++    struct capsule_slots {
++        ggml_tensor * a[64][3] = {};
++        ggml_tensor * b[64][3] = {};
++        bool active = false;
++        std::string domain;
++        ggml_context_ptr ctx;
++        ggml_backend_buffer_ptr buf;
++    } cap;
++    // загрузка/выгрузка капсулы (T3CAP02). 0 = ок. Вызывать из triton-server /capsule.
++    int32_t capsule_load(const std::string & path);
++    void capsule_clear();
 +
 +    template <bool embed>
 +    struct graph : public llm_graph_context {

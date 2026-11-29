@@ -29,7 +29,6 @@ struct Triton {
     const llama_vocab * vocab = nullptr;
     llama_batch_ext * batch = nullptr;
     llama_sampler * smpl = nullptr;
-    llama_adapter_lora * capsule = nullptr;
     std::string active_domain;
     llama_pos n_cur = 0;              // сколько токенов уже в KV
     std::mutex mu;                    // один запрос за раз (v1)
@@ -59,17 +58,12 @@ static bool model_load(const std::string & path, uint32_t n_ctx, int ngl) {
     return true;
 }
 
-static bool capsule_swap(const std::string & lora_path) {
+static bool capsule_swap(const std::string & path) {
     std::lock_guard<std::mutex> lk(T.mu);
-    if (T.capsule) { llama_adapter_lora_free(T.capsule); T.capsule = nullptr; }
-    T.active_domain.clear();
-    if (lora_path.empty()) { llama_set_adapters_lora(T.ctx, nullptr, 0, nullptr); return true; }
-    T.capsule = llama_adapter_lora_init(T.model, lora_path.c_str());
-    if (!T.capsule) return false;
-    llama_adapter_lora * adps[1] = { T.capsule };
-    float scales[1] = { 1.0f };
-    llama_set_adapters_lora(T.ctx, adps, 1, scales);
-    T.active_domain = lora_path;
+    if (path.empty()) { llama_t3_capsule_clear(T.model); T.active_domain.clear(); return true; }
+    int32_t rc = llama_t3_capsule_load(T.model, path.c_str());
+    if (rc != 0) { fprintf(stderr, "[triton] capsule_load rc=%d\n", rc); return false; }
+    T.active_domain = path;
     return true;
 }
 

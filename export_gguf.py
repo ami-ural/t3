@@ -40,7 +40,7 @@ def main():
     w.add_embedding_length(D)
     w.add_block_count(38)
     w.add_uint32("t3.loop.z0", 8); w.add_uint32("t3.loop.z1", 31); w.add_uint32("t3.loop.passes", 3)
-    w.add_uint32("t3.capsule.z0", 15); w.add_uint32("t3.capsule.z1", 28); w.add_uint32("t3.capsule.rank", 16)
+    w.add_uint32("t3.capsule.z0", 15); w.add_uint32("t3.capsule.z1", 29); w.add_uint32("t3.capsule.rank", 16)
     w.add_feed_forward_length(FF)
     w.add_head_count(H)
     w.add_head_count_kv(KV)
