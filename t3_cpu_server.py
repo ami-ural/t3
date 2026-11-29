@@ -10,19 +10,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import delta_lab as dl
 import domains as dm
 import store_search
-from t3_engine import T3Engine, FETCH, FETCH_END, EOS
+from t3_engine import FETCH, FETCH_END, EOS
+import numpy as np
+from t3_engines import make_engine
 
 PORT = 8377
-STATE = {"engine": None, "step": None, "registry": {}, "lock": threading.Lock()}
+STATE = {"engine": None, "step": None, "registry": {}, "lock": threading.Lock(), "rng": None}
 
 
-def init(bin_path=None, tok_path=None):
-    bin_path = bin_path or f"{dl.BASE}/checkpoints/t3_v2/t3_cpu.bin"
-    tok_path = tok_path or dl.TOK
-    STATE["engine"] = T3Engine(bin_path, tok_path)
-    STATE["step"] = "cpu-bin"   # ствол t3_cpu.bin (step в meta ternary_export)
+def init(bin_path=None, tok_path=None, engine="auto"):
+    eng, kind = make_engine(engine, bin_path)
+    STATE["engine"] = eng
+    STATE["engine_kind"] = kind
+    STATE["rng"] = np.random.default_rng()
+    STATE["step"] = "575" if "mlx" in kind else "575(cpu-экспорт)"
     STATE["registry"] = dm.load()
-    print(f"[runtime-cpu] ствол {os.path.basename(bin_path)}, доменов {len(STATE['registry'])}, луп ×3 (в ядре)", flush=True)
+    print(f"[runtime] движок {kind}, доменов {len(STATE['registry'])}, луп ×3", flush=True)
 
 
 def answer(question, guided=True, max_tok=200, temp=0.0, top_k=0):
@@ -52,12 +55,12 @@ def answer(question, guided=True, max_tok=200, temp=0.0, top_k=0):
                     provenance.append({"fetch_error": str(e)[:100]})
     eng.prefill(ids0)
     while i < max_tok:
-        t = eng.sample(temp, top_k)
+        t = eng.sample(temp, top_k, STATE["rng"])
         if t == FETCH:
             eng.step(FETCH)
             q = []
             while len(q) < 64:
-                qt = eng.sample(temp, top_k)
+                qt = eng.sample(temp, top_k, STATE["rng"])
                 if qt == FETCH_END:
                     break
                 q.append(qt)
@@ -119,7 +122,7 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self._send(200, {"ok": True, "step": STATE["step"], "domains": len(STATE["registry"]), "engine": "cpu"})
+            self._send(200, {"ok": True, "step": STATE["step"], "domains": len(STATE["registry"]), "engine": STATE.get("engine_kind", "?")})
         else:
             self._send(404, {"error": "nf"})
 
@@ -146,7 +149,7 @@ class H(BaseHTTPRequestHandler):
         elif self.path == "/domain":
             if req.get("unload"):
                 with STATE["lock"]:
-                    STATE["engine"].unload_capsule()
+                    STATE["engine"].unload()
                 self._send(200, {"unloaded": True})
             else:
                 self._send(200, {"error": "use /answer guided for domain selection"})
@@ -162,7 +165,8 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default=None)
     ap.add_argument("--port", type=int, default=PORT)
+    ap.add_argument("--engine", default="auto", choices=["auto", "mlx", "cpu"])
     a = ap.parse_args()
-    init(a.bin)
+    init(a.bin, engine=a.engine)
     print(f"[runtime-cpu] :{a.port}", flush=True)
     ThreadingHTTPServer(("127.0.0.1", a.port), H).serve_forever()
