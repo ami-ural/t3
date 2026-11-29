@@ -101,8 +101,8 @@ def main():
     w.add_token_list(toks_b)
     w.add_token_types(types)
     w.add_unk_token_id(0)
-    w.add_bos_token_id(1)
-    w.add_eos_token_id(1)
+    w.add_bos_token_id(0)   # <|bos|>=0 по словарю bpe_117k (было 1 — конфликт с eos)
+    w.add_eos_token_id(1)   # <|eos|>=1
     pairs = []
     for m in merges:
         if isinstance(m, str):
