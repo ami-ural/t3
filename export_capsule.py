@@ -4,7 +4,6 @@
 #         B codes int8 [N,r], B alpha fp16 [N]  (тернарные распакованные, α per-output-channel)
 import json, os, struct, sys
 import numpy as np
-import mlx.core as mx
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 
@@ -18,6 +17,7 @@ def unpack(pk, alpha, shape):
     return codes, np.asarray(alpha, dtype=np.float32).ravel().astype(np.float16)
 
 def main(delta_path, out_path, layers=range(15, 29)):
+    import mlx.core as mx   # лениво: в замороженном бинарнике (CPU-only) не нужен — .bin кэш уже в бандле
     arrays = dict(mx.load(delta_path).items())
     meta = json.load(open(delta_path + ".meta.json"))
     rank = meta["rank"]
