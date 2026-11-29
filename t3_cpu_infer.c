@@ -452,22 +452,45 @@ void t3_dbg_buf(int which, const char* path) {
     fwrite(src, 2, n, f); fclose(f);
 }
 
-static void head_logits(const uint16_t* x, float* logits, int nthreads) {
-    (void)nthreads;
-    const int D = M.dim, V = M.vocab;
-    static float xf[8192];
-    for (int i = 0; i < D; ++i) xf[i] = t3_f2f(x[i]);
-    for (int v = 0; v < V; ++v) {
+typedef struct { const float* xf; float* logits; int D, V, v0, v1; } headjob_t;
+static void* head_worker(void* arg) {
+    headjob_t* j = (headjob_t*)arg;
+    const int D = j->D;
+    for (int v = j->v0; v < j->v1; ++v) {
         const float* __restrict e = M.embed_f32 + (size_t)v * D;
         float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
         int k = 0;
         for (; k + 4 <= D; k += 4) {
-            s0 += e[k] * xf[k]; s1 += e[k+1] * xf[k+1];
-            s2 += e[k+2] * xf[k+2]; s3 += e[k+3] * xf[k+3];
+            s0 += e[k] * j->xf[k]; s1 += e[k+1] * j->xf[k+1];
+            s2 += e[k+2] * j->xf[k+2]; s3 += e[k+3] * j->xf[k+3];
         }
-        for (; k < D; ++k) s0 += e[k] * xf[k];
-        logits[v] = (s0 + s1) + (s2 + s3);
+        for (; k < D; ++k) s0 += e[k] * j->xf[k];
+        j->logits[v] = (s0 + s1) + (s2 + s3);
     }
+    return NULL;
+}
+static void head_logits(const uint16_t* x, float* logits, int nthreads) {
+    if (nthreads < 1) nthreads = 1;
+    if (nthreads > 64) nthreads = 64;
+    const int D = M.dim, V = M.vocab;
+    static float xf[8192];
+    for (int i = 0; i < D; ++i) xf[i] = t3_f2f(x[i]);
+    t3_thread_t th[64]; headjob_t jobs[64];
+    int per = (V + nthreads - 1) / nthreads, nt = 0;
+    for (int t = 0; t < nthreads; ++t) {
+        int v0 = t * per, v1 = v0 + per;
+        if (v0 >= V) break;
+        if (v1 > V) v1 = V;
+        jobs[nt] = (headjob_t){xf, logits, D, V, v0, v1};
+        if (t3_thread_create(&th[nt], head_worker, &jobs[nt]) == 0) nt++;
+        else head_worker(&jobs[nt]);
+    }
+#if defined(_WIN32)
+    WaitForMultipleObjects(nt, th, TRUE, INFINITE);
+    for (int t = 0; t < nt; ++t) CloseHandle(th[t]);
+#else
+    for (int t = 0; t < nt; ++t) pthread_join(th[t], NULL);
+#endif
 }
 
 static uint8_t* cap_base = NULL;
