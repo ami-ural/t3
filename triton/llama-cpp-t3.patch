@@ -1,0 +1,92 @@
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index fe0b808..7112219 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -8,6 +8,7 @@
+ 
+ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+     { LLM_ARCH_CLIP,             "clip"             }, // dummy, only used by llama-quantize
++    { LLM_ARCH_T3,               "t3"               },
+     { LLM_ARCH_LLAMA,            "llama"            },
+     { LLM_ARCH_LLAMA4,           "llama4"           },
+     { LLM_ARCH_DECI,             "deci"             },
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 305aae2..f6d0f90 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -12,6 +12,7 @@
+ 
+ enum llm_arch {
+     LLM_ARCH_CLIP,
++    LLM_ARCH_T3,
+     LLM_ARCH_LLAMA,
+     LLM_ARCH_LLAMA4,
+     LLM_ARCH_DECI,
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index f06ea2e..acc26c0 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -45,6 +45,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+     switch (arch) {
+         case LLM_ARCH_CLIP:
+             return new llama_model_clip(params);
++        case LLM_ARCH_T3:
++            return new llama_model_t3(params);
+         case LLM_ARCH_LLAMA:
+             return new llama_model_llama(params);
+         case LLM_ARCH_LLAMA4:
+@@ -3495,7 +3497,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                     llama_memory_i::layer_reuse_cb reuse = nullptr;
+                     llama_kv_cache::layer_share_cb share = nullptr;
+ 
+-                    if (arch == LLM_ARCH_GEMMA3N || arch == LLM_ARCH_GEMMA4) {
++                    if (arch == LLM_ARCH_GEMMA3N || arch == LLM_ARCH_GEMMA4 || arch == LLM_ARCH_T3) {
+                         reuse = [&](int32_t il) -> int32_t {
+                             return hparams.has_kv(il) ? -1 : (int32_t) hparams.kv_source(il);
+                         };
+@@ -3583,7 +3585,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                                 hparams.swa_type,
+                                 nullptr,
+                                 filter,
+-                                nullptr,
++                                reuse,
+                                 nullptr);
+                     }
+                 }
+@@ -3836,6 +3838,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+         case LLM_ARCH_HY_V4_FLASH:
+             return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_IMROPE : LLAMA_ROPE_TYPE_NORM;
+ 
++        case LLM_ARCH_T3:
+         // the pairs of head values are offset by n_rot/2
+         case LLM_ARCH_FALCON:
+         case LLM_ARCH_FALCON_H1:
+diff --git a/src/models/models.h b/src/models/models.h
+index 128722e..104217a 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -182,6 +182,24 @@ struct llama_model_llama : public llama_model_base {
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
+ 
++struct llama_model_t3 : public llama_model_base {
++    llama_model_t3(const struct llama_model_params & params) : llama_model_base(params) {}
++    void load_arch_hparams(llama_model_loader & ml) override;
++    void load_arch_tensors(llama_model_loader & ml) override;
++
++    // конфиг лупа/капсул (читается из GGUF)
++    uint32_t loop_z0 = 8, loop_z1 = 30, loop_passes = 3;
++    uint32_t capsule_z0 = 15, capsule_z1 = 28, capsule_rank = 16;
++    uint32_t n_phys_layers = 38; // физические веса (block_count из файла)
++
++    template <bool embed>
++    struct graph : public llm_graph_context {
++        graph(const llm_graph_params & params);
++    };
++
++    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
++};
++
+ struct llama_model_llama4 : public llama_model_base {
+     llama_model_llama4(const struct llama_model_params & params) : llama_model_base(params) {}
+     void load_arch_hparams(llama_model_loader & ml) override;

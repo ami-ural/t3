@@ -35,10 +35,12 @@ def main():
                 return np.asarray(z["w|" + c])
         raise KeyError(k)
 
-    w = GGUFWriter(OUT, arch="llama")
+    w = GGUFWriter(OUT, arch="t3")
     w.add_context_length(4096)
     w.add_embedding_length(D)
-    w.add_block_count(84)
+    w.add_block_count(38)
+    w.add_uint32("t3.loop.z0", 8); w.add_uint32("t3.loop.z1", 31); w.add_uint32("t3.loop.passes", 3)
+    w.add_uint32("t3.capsule.z0", 15); w.add_uint32("t3.capsule.z1", 28); w.add_uint32("t3.capsule.rank", 16)
     w.add_feed_forward_length(FF)
     w.add_head_count(H)
     w.add_head_count_kv(KV)
@@ -54,10 +56,9 @@ def main():
         a = np.ascontiguousarray(arr.T).astype(np.float32)
         w.add_tensor(name, a, raw_shape=a.shape, raw_dtype=GGMLQuantizationType.F32)
 
-    NL = 84
+    NL = 38
     for b in range(NL):
-        src = unroll(b)
-        pre = f"blocks.{src}"
+        pre = f"blocks.{b}"
         qkv = get(f"{pre}.qkv.latent")            # npz [in=2560, out=3584]
         add_f16(f"blk.{b}.attn_q.weight", qkv[:, 0:2560])      # срез по out -> [2560,2560]
         add_f16(f"blk.{b}.attn_k.weight", qkv[:, 2560:3072])
@@ -68,7 +69,7 @@ def main():
         add_f16(f"blk.{b}.ffn_down.weight", get(f"{pre}.down.latent"))
         add_f32(f"blk.{b}.attn_norm.weight", get(f"{pre}.ln1.weight"))
         add_f32(f"blk.{b}.ffn_norm.weight", get(f"{pre}.ln2.weight"))
-        if b % 20 == 0: print(f"  блок {b}/84", flush=True)
+        if b % 10 == 0: print(f"  блок {b}/38", flush=True)
 
     emb = get("embed.weight")                      # npz уже [vocab=120000, 2560] — без транспонирования
     a = np.ascontiguousarray(emb).astype(np.float16)
