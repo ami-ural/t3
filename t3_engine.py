@@ -2,13 +2,14 @@
 # t3_engine.py — обвязка libt3cpu (C-ядро) с API уровня KVSession (delta_lab).
 # prefill/step/swap/sample; swap капсулы из npz-дельты через конвертер export_capsule.
 # Контур (fetch-протокол, домены, provenance) живёт в t3_cpu_server.py — здесь только механизм.
-import ctypes, os, tempfile, time
+import ctypes, os, sys, tempfile, time
 import numpy as np
 from tokenizers import Tokenizer
 import export_capsule as ec
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-LIB = ctypes.CDLL(f"{BASE}/libt3cpu.dylib")
+_LIBNAME = {"darwin": "libt3cpu.dylib", "linux": "libt3cpu.so", "win32": "libt3cpu.dll"}[sys.platform]
+LIB = ctypes.CDLL(os.path.join(BASE, _LIBNAME))
 LIB.t3_init.argtypes = [ctypes.c_char_p]; LIB.t3_init.restype = ctypes.c_int
 LIB.t3_prefill.argtypes = [ctypes.POINTER(ctypes.c_uint32), ctypes.c_int]
 LIB.t3_forward.argtypes = [ctypes.POINTER(ctypes.c_uint32), ctypes.c_int]
