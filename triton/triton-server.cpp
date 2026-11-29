@@ -152,15 +152,74 @@ struct Store {
     }
 };
 
+// ---- реестр доменов (T3RG01, guided-поиск как domains.py) ----
+struct DomainReg {
+    struct Dom { std::string name, cap; std::unordered_map<std::string,int> tf; int len = 0; };
+    std::vector<Dom> doms;
+    double avg = 0;
+    bool ok = false;
+    bool load(const std::string & path) {
+        FILE * f = fopen(path.c_str(), "rb");
+        if (!f) return false;
+        char mg[6]; uint32_t nd;
+        if (fread(mg,1,6,f)!=6 || memcmp(mg,"T3RG01",6)) { fclose(f); return false; }
+        if (fread(&nd,4,1,f)!=1) { fclose(f); return false; }
+        for (uint32_t i=0;i<nd;++i) {
+            Dom d;
+            uint32_t nl, cl, nt, bl;
+            if (fread(&nl,4,1,f)!=1) break; d.name.resize(nl); if (fread(&d.name[0],1,nl,f)!=nl) break;
+            if (fread(&cl,4,1,f)!=1) break; d.cap.resize(cl);  if (fread(&d.cap[0],1,cl,f)!=cl) break;
+            if (fread(&nt,4,1,f)!=1) break;
+            if (fread(&bl,4,1,f)!=1) break;
+            std::string blob(bl, '\0'); if (bl && fread(&blob[0],1,bl,f)!=bl) break;
+            size_t p = 0;
+            while (p < blob.size()) {
+                size_t z = blob.find('\0', p);
+                if (z == std::string::npos) z = blob.size();
+                d.tf[blob.substr(p, z-p)]++;
+                p = z + 1;
+            }
+            d.len = (int) d.tf.size();
+            avg += d.len;
+            doms.push_back(std::move(d));
+        }
+        fclose(f);
+        if (!doms.empty()) avg /= doms.size();
+        ok = !doms.empty();
+        return true;
+    }
+    // BM25 по карточкам; возвращает индекс домена или -1
+    int search(const std::vector<std::string> & q) {
+        if (!ok) return -1;
+        int best = -1; float bs = 0;
+        const int N = (int) doms.size();
+        for (int i = 0; i < N; ++i) {
+            float s = 0;
+            for (auto & t : q) {
+                auto it = doms[i].tf.find(t);
+                if (it == doms[i].tf.end()) continue;
+                int df = 0;
+                for (auto & d2 : doms) if (d2.tf.count(t)) df++;
+                float idf = logf(1.0f + (N - df + 0.5f)/(df + 0.5f));
+                s += idf * (it->second * 2.2f) / (it->second + 1.2f*(1-0.75f+0.75f*doms[i].len/(float)avg));
+            }
+            if (s > bs) { bs = s; best = i; }
+        }
+        return best;
+    }
+};
+
 struct Triton {
     llama_model   * model = nullptr;
     llama_context * ctx   = nullptr;
     const llama_vocab * vocab = nullptr;
     llama_batch_ext * batch = nullptr;
     std::vector<Store> stores;
+    DomainReg reg;
     llama_pos n_cur = 0;
     std::mutex mu;
-    std::string active_domain;
+    std::string active_domain;   // путь активной капсулы (внутреннее сравнение)
+    std::string active_name;     // имя домена для ответов API
 };
 static Triton T;
 
@@ -178,9 +237,8 @@ static bool model_load(const std::string & path, uint32_t n_ctx, int ngl) {
     return true;
 }
 
-static bool capsule_swap(const std::string & path) {
-    std::lock_guard<std::mutex> lk(T.mu);
-    if (path.empty()) { llama_t3_capsule_clear(T.model); T.active_domain.clear(); return true; }
+static bool capsule_swap_locked(const std::string & path) {   // вызывать под T.mu
+    if (path.empty()) { llama_t3_capsule_clear(T.model); T.active_domain.clear(); T.active_name.clear(); return true; }
     if (llama_t3_capsule_load(T.model, path.c_str()) != 0) return false;
     T.active_domain = path;
     return true;
@@ -228,16 +286,41 @@ static llama_sampler * make_sampler(float temp, int top_k, uint32_t seed) {
 }
 
 // генерация с fetch-контуром + BM25 + инъекция memory
+static bool capsule_swap(const std::string & path) {
+    std::lock_guard<std::mutex> lk(T.mu);
+    return capsule_swap_locked(path);
+}
+
+// история токенов текущего диалога — для ре-префилла при смене домена
+static std::vector<llama_token> g_hist;
+
+static bool domain_swap_by_name(int dom_idx) {
+    if (dom_idx < 0) return false;
+    const std::string & cap = T.reg.doms[dom_idx].cap;
+    if (cap == T.active_domain) return false;
+    if (!capsule_swap_locked(cap)) return false;
+    T.active_name = T.reg.doms[dom_idx].name;
+    return true;
+}
+
 static std::string generate(const std::string & prompt, int max_tok, float temp, int top_k,
-                            std::string & prov) {
+                            bool guided, std::string & prov) {
     std::lock_guard<std::mutex> lk(T.mu);
     prov.clear();
     llama_memory_clear(llama_get_memory(T.ctx), true);
     T.n_cur = 0;
 
+    // GUIDED пре-фетч: домен ищем ДО генерации, капсула активна с первого токена
+    if (guided && T.reg.ok) {
+        int d = T.reg.search(query_terms(prompt));
+        if (d >= 0 && domain_swap_by_name(d))
+            prov += "{\"guided\": \"" + T.reg.doms[d].name + "\"},";
+    }
+
     const int n_prompt = -llama_tokenize(T.vocab, prompt.c_str(), (int) prompt.size(), nullptr, 0, true, true);
     std::vector<llama_token> ptoks(n_prompt);
     llama_tokenize(T.vocab, prompt.c_str(), (int) prompt.size(), ptoks.data(), n_prompt, true, true);
+    g_hist = ptoks;
     if (!eval_tokens(ptoks.data(), n_prompt, 0, true)) return "[decode error]";
     T.n_cur = n_prompt;
 
@@ -263,6 +346,17 @@ static std::string generate(const std::string & prompt, int max_tok, float temp,
                 if (!eval_tokens(&qt, 1, T.n_cur, true)) break;
                 T.n_cur += 1;
             }
+            // каркас: поиск ДОМЕНА по запросу; смена -> swap + ре-префилл истории
+            if (guided && T.reg.ok) {
+                int d = T.reg.search(query_terms(query));
+                if (d >= 0 && domain_swap_by_name(d)) {
+                    prov += "{\"mid_swap\": \"" + T.reg.doms[d].name + "\"},";
+                    llama_memory_clear(llama_get_memory(T.ctx), true);
+                    T.n_cur = 0;
+                    if (!eval_tokens(g_hist.data(), (int) g_hist.size(), 0, true)) break;
+                    T.n_cur = (llama_pos) g_hist.size();
+                }
+            }
             // каркас: BM25 по сторам -> инъекция <memory>чанк</memory>
             bool injected = false;
             for (auto & st : T.stores) {
@@ -282,6 +376,7 @@ static std::string generate(const std::string & prompt, int max_tok, float temp,
                 inj.push_back(TOK_MEMORY_END);
                 if (!eval_tokens(inj.data(), (int) inj.size(), T.n_cur, true)) break;
                 T.n_cur += inj.size();
+                g_hist.insert(g_hist.end(), inj.begin(), inj.end());
                 for (auto x : inj) llama_sampler_accept(smpl, x);
                 prov += "{\"fetch\": true, \"query\": \"" + query + "\", \"store_hit\": " +
                         std::to_string(hits[0].first) + ", \"cid_doc\": " + std::to_string(hits[0].second) + "},";
@@ -297,6 +392,7 @@ static std::string generate(const std::string & prompt, int max_tok, float temp,
         llama_token one = t;
         if (!eval_tokens(&one, 1, T.n_cur, true)) break;
         T.n_cur += 1;
+        g_hist.push_back(t);
     }
     llama_sampler_free(smpl);
     if (!prov.empty()) prov.pop_back();
@@ -329,6 +425,10 @@ int main(int argc, char ** argv) {
         else if (a == "--port" && i+1 < argc) port = std::atoi(argv[++i]);
         else if (a == "-ngl" && i+1 < argc) ngl = std::atoi(argv[++i]);
         else if (a == "-c" && i+1 < argc) n_ctx = (uint32_t) std::atoi(argv[++i]);
+        else if (a == "--registry" && i+1 < argc) {
+            if (T.reg.load(argv[++i])) fprintf(stderr, "[triton] реестр: %zu доменов\n", T.reg.doms.size());
+            else fprintf(stderr, "[triton] реестр НЕ загружен\n");
+        }
         else if (a == "--store" && i+1 < argc) {
             std::string d = argv[++i];
             stores.emplace_back(d + "/store.bin", d + "/chunks.meta.jsonl");
@@ -350,13 +450,13 @@ int main(int argc, char ** argv) {
         float temp = jv(req.body, "temp").empty() ? 0.f : std::stof(jv(req.body, "temp"));
         int top_k = jv(req.body, "top_k").empty() ? 0 : std::stoi(jv(req.body, "top_k"));
         std::string prov;
-        std::string ans = generate(q.empty() ? "..." : q, 200, temp, top_k, prov);
-        res.set_content("{\"answer\": \"" + jesc(ans) + "\", \"provenance\": [" + prov + "], \"domain\": \"" + T.active_domain + "\"}", "application/json");
+        std::string ans = generate(q.empty() ? "..." : q, 200, temp, top_k, true, prov);
+        res.set_content("{\"answer\": \"" + jesc(ans) + "\", \"provenance\": [" + prov + "], \"domain\": \"" + T.active_name + "\"}", "application/json");
     });
     svr.Post("/think", [](const httplib::Request & req, httplib::Response & res) {
         std::string ctx = jv(req.body, "context");
         std::string prov;
-        std::string ans = generate(ctx + "\n\nДействие (JSON): ", 160, 0.f, 0, prov);
+        std::string ans = generate(ctx + "\n\nДействие (JSON): ", 160, 0.f, 0, true, prov);
         res.set_content("{\"action\": \"" + jesc(ans) + "\"}", "application/json");
     });
     svr.Post("/capsule", [](const httplib::Request & req, httplib::Response & res) {
@@ -381,7 +481,7 @@ int main(int argc, char ** argv) {
     });
     svr.Get("/health", [](const httplib::Request &, httplib::Response & res) {
         std::string st; for (auto & s : T.stores) if (s.ok) st += std::to_string(s.n_docs) + ",";
-        res.set_content("{\"ok\": true, \"domain\": \"" + T.active_domain + "\", \"stores\": [" + st + "]}", "application/json");
+        res.set_content("{\"ok\": true, \"domain\": \"" + T.active_name + "\", \"stores\": [" + st + "]}", "application/json");
     });
     fprintf(stderr, "[triton] :%d\n", port);
     svr.listen("127.0.0.1", port);
