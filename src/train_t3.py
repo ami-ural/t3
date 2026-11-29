@@ -354,11 +354,16 @@ class ShardsData:
         return self.rng.randrange(self.n_tr)
     def _trace_row(self, ctx):
         # упаковка НЕСКОЛЬКИХ трасс в окно (без паддинга НУЛЯМИ — иначе 92% окна = <|bos|>)
-        parts, total = [], 0
+        # BOS (0) в начало окна и EOS (1) между трассами — зеркало серверной токенизации;
+        # без этого EOS выпадает из обучения при fetch_share=1.0 (модель не учится завершать)
+        parts = [np.array([0], dtype=np.uint32)]
+        total = 1
         while total < ctx:
             i = self._pick_trace()
             seg = np.asarray(self.tr_ids[self.tr_off[i]: self.tr_off[i + 1]])
-            parts.append(seg); total += len(seg)
+            parts.append(seg)
+            parts.append(np.array([1], dtype=np.uint32))
+            total += len(seg) + 1
         return np.concatenate(parts)[:ctx]
 
     def batch(self, n, ctx):
