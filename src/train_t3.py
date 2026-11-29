@@ -219,24 +219,40 @@ print(f"параметров: {_psum/1e9:.2f}B", flush=True)
 
 STUCK = StuckMeter(model)
 
-def loss_fn_seg(m, ids):
+def mem_mask(ids):
+    """Веса целевых позиций: 0 внутри <|memory|>..<|/memory|> (градиент на запрос и синтез,
+    не на зубрёжку чанка — Политика обучения, полоса 2). None = маскирование выключено."""
+    if not cfg.get("loss_mask_memory", True):
+        return None
+    a = np.asarray(ids)
+    open_ = np.cumsum(a == 5, axis=1)
+    close = np.cumsum(a == 6, axis=1)
+    # блок включая оба маркера: внутри скобок + сам <|/memory|> (6) — каркас их подставляет, модель их не эмитит
+    inside = (open_ > close) | (a == 6)
+    return mx.array((~inside[:, 1:]).astype(np.float32))
+
+def loss_fn_seg(m, ids, w=None):
     h = m(ids)
     tgt = ids[:, 1:]
     T = h.shape[1] - 1
     step = (T + NSEG - 1) // NSEG
-    nll, cnt = 0.0, 0
+    nll, cnt = 0.0, 0.0
     for st in range(0, T, step):
         e = min(st + step, T)
         lg = (h[:, st:e + 1] @ mx.transpose(m.head_w).astype(mx.float16)).astype(mx.float32)
         lp = mx.logsumexp(lg[:, :-1, :], axis=-1) - mx.take_along_axis(
             lg[:, :-1, :], tgt[:, st:e][:, :, None], axis=2).squeeze(2)
-        nll = nll + lp.sum(); cnt += lp.size
+        if w is not None:
+            ws = w[:, st:e]
+            nll = nll + (lp * ws).sum(); cnt += ws.sum()
+        else:
+            nll = nll + lp.sum(); cnt += lp.size
     return nll / cnt
 
 if a.compile:
-    def _loss_c(params, ids, _m=model):
+    def _loss_c(params, ids, w, _m=model):
         _m.update(params)
-        return loss_fn_seg(_m, ids)
+        return loss_fn_seg(_m, ids, w)
     lag = mx.value_and_grad(mx.compile(_loss_c))
 else:
     lag = mx.value_and_grad(loss_fn_seg)
@@ -518,19 +534,20 @@ while TOTAL is None or state["step"] < TOTAL:
                         for i, v in enumerate(tree)]
             return tree
         active = _filt(model.parameters())
-        def _loss_ap(ap, ids, _m=model):
+        def _loss_ap(ap, ids, w, _m=model):
             _m.update(ap)
-            return loss_fn_seg(_m, ids)
+            return loss_fn_seg(_m, ids, w)
         lag_s = mx.value_and_grad(_loss_ap)
     else:
         lag_s, active = lag, None
     for _ in range(NACC):
         td = time.time(); ids = data.batch(MICROBS, ctx_now); t_data += time.time() - td
         tl = time.time()
+        wmask = mem_mask(ids)
         if LISA > 0:
-            loss, grads = lag_s(active, ids)
+            loss, grads = lag_s(active, ids, wmask)
         else:
-            loss, grads = lag(model.parameters() if a.compile else model, ids)
+            loss, grads = lag(model.parameters() if a.compile else model, ids, wmask)
         ls.append(float(loss))
         acc = grads if acc is None else mxu.tree_map(lambda x, y: x + y, acc, grads)
         mx.eval(acc)
