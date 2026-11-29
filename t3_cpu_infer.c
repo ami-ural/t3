@@ -7,6 +7,7 @@
 #include <string.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include "t3_portable.h"
@@ -53,6 +54,7 @@ typedef struct {
     int N[5];
     uint16_t* ln[2][64];
     uint16_t* embed;
+    float* embed_f32;
     float* rc; float* rs;
     uint16_t* lnf;
     uint16_t* kc; uint16_t* vc;
@@ -155,6 +157,8 @@ int t3_init(const char* path) {
     M.u    = (uint16_t*)aligned_alloc(64, (size_t)FF * 2);
     M.act  = (uint16_t*)aligned_alloc(64, (size_t)FF * 2);
     M.logits = (float*)aligned_alloc(64, (size_t)M.vocab * 4);
+    M.embed_f32 = (float*)aligned_alloc(64, (size_t)M.vocab * D * 4);
+    for (size_t i = 0; i < (size_t)M.vocab * D; ++i) M.embed_f32[i] = t3_f2f(M.embed[i]);
     return 0;
 }
 
@@ -341,12 +345,17 @@ static void t3_prefill_base(const uint32_t* ids, int T, int napps_lim, int base)
 
 void t3_prefill_limited(const uint32_t* ids, int T, int napps_lim) { t3_prefill_base(ids, T, napps_lim, 0); }
 
+#ifndef T3_PREFILL_CHUNK
 #define T3_PREFILL_CHUNK 1024
+#endif
 void t3_prefill(const uint32_t* ids, int T) {
-    if (T <= T3_PREFILL_CHUNK) { t3_prefill_base(ids, T, 0, 0); return; }
+    int chunk = T3_PREFILL_CHUNK;
+    const char* e = getenv("T3_CHUNK");
+    if (e) { int c = atoi(e); if (c >= 16 && c <= M.maxc) chunk = c; }
+    if (T <= chunk) { t3_prefill_base(ids, T, 0, 0); return; }
     int done = 0;
     while (done < T) {
-        int tc = T - done < T3_PREFILL_CHUNK ? T - done : T3_PREFILL_CHUNK;
+        int tc = T - done < chunk ? T - done : chunk;
         t3_prefill_base(ids + done, tc, 0, done);
         done += tc;
     }
@@ -449,10 +458,15 @@ static void head_logits(const uint16_t* x, float* logits, int nthreads) {
     static float xf[8192];
     for (int i = 0; i < D; ++i) xf[i] = t3_f2f(x[i]);
     for (int v = 0; v < V; ++v) {
-        const uint16_t* e = M.embed + (size_t)v * D;
-        float s = 0.f;
-        for (int k = 0; k < D; ++k) s += t3_f2f(e[k]) * xf[k];
-        logits[v] = s;
+        const float* __restrict e = M.embed_f32 + (size_t)v * D;
+        float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+        int k = 0;
+        for (; k + 4 <= D; k += 4) {
+            s0 += e[k] * xf[k]; s1 += e[k+1] * xf[k+1];
+            s2 += e[k+2] * xf[k+2]; s3 += e[k+3] * xf[k+3];
+        }
+        for (; k < D; ++k) s0 += e[k] * xf[k];
+        logits[v] = (s0 + s1) + (s2 + s3);
     }
 }
 
