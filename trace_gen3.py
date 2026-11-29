@@ -16,7 +16,7 @@ p = argparse.ArgumentParser()
 p.add_argument("--out", default=f"{T3}/data/traces_v3")
 p.add_argument("--n1",    type=int, default=600000)   # P1 EN numina (весь запас ~688K)
 p.add_argument("--n1ru",  type=int, default=7500)     # P1-RU ru_reason (весь объём)
-p.add_argument("--n1syn", type=int, default=1200000)  # P1-RU синтетика (шаблоны GSM-стил)
+p.add_argument("--n1syn", type=int, default=400000)   # P1-RU синтетика (доля снижена: появились реальные)
 p.add_argument("--n2",    type=int, default=650000)   # P2 прямой удар (+entity swap)
 p.add_argument("--n3",    type=int, default=270000)   # P3 цепной синтез
 p.add_argument("--n4",    type=int, default=80000)    # P4 дыра-гипотеза
@@ -126,6 +126,46 @@ def pl(n, forms):
     if n == 1: return forms[0]
     if 1 < n < 5: return forms[1]
     return forms[2]
+
+# ---------- П1-RU: настоящие RU-мат датасеты (gsm8k-ru, T-math, saiga_scored) ----------
+def gen_p1_ru_real(em):
+    import pyarrow.parquet as pq
+    made = 0
+    # gsm8k-ru: вопрос/ответ в стиле GSM (<<>> и ####)
+    for f in sorted(glob.glob(f"{T3}/data/hf/d0rj__gsm8k-ru/**/*.parquet", recursive=True)):
+        for r in pq.read_table(f, columns=["question", "answer"]).to_pylist():
+            q, s = (r.get("question") or "").strip(), (r.get("answer") or "").strip()
+            if len(q) < 30 or len(s) < 30 or cyr_frac(q) < 0.5: continue
+            em.emit(1, [STATE[1] + q, s], {"src": "gsm8k_ru", "q": q[:100]})
+            made += 1
+    # T-math: олимпиадные задачи (мало, но золото) — вопрос + разбор из solutions
+    for f in sorted(glob.glob(f"{T3}/data/hf/t-tech__T-math/**/*.parquet", recursive=True)):
+        for r in pq.read_table(f).to_pylist():
+            q = (r.get("question") or "").strip()
+            sols = r.get("solutions") or []
+            s = "\n\n".join(x.strip() for x in sols if x and x.strip())
+            ans = (r.get("full_answer") or r.get("verifiable_answer") or "").strip()
+            if s and ans: s += f"\n\nОтвет: {ans}."
+            if len(q) < 30 or len(s) < 30: continue
+            em.emit(1, [STATE[1] + q, s], {"src": "tmath", "q": q[:100]})
+            made += 1
+    # saiga_scored: математические и логические срезы (messages-формат, фильтр по теме и языку)
+    try:
+        for f in sorted(glob.glob(f"{T3}/data/hf/IlyaGusev__saiga_scored/**/*.parquet", recursive=True)):
+            for r in pq.read_table(f).to_pylist():
+                topic = str(r.get("sonnet_topic", "")).lower()
+                if not any(k in topic for k in ("math", "reason", "logic", "матем")): continue
+                if str(r.get("language", "")).lower() not in ("russian", "ru"): continue
+                msgs = r.get("messages") or []
+                if len(msgs) < 2: continue
+                q = (msgs[0].get("content") or "").strip()
+                s = (msgs[1].get("content") or "").strip()
+                if len(q) < 30 or len(s) < 30: continue
+                em.emit(1, [STATE[1] + q, s], {"src": "saiga_math", "q": q[:100]})
+                made += 1
+    except Exception as e:
+        print(f"saiga: пропуск ({e})", flush=True)
+    print(f"P1-RU real: {made} трасс", flush=True)
 
 def gen_p1_syn(em):
     """Синтетика RU GSM-стил: задачи генерируются с гарантированно верным решением."""
@@ -343,6 +383,7 @@ def gen_p6(em):
 em = Emitter()
 print("П1 логика EN (numina):", flush=True);      gen_p1(em)
 print("П1 логика RU (ru_reason):", flush=True);   gen_p1_ru(em)
+print("П1 логика RU (реальные датасеты):", flush=True); gen_p1_ru_real(em)
 print("П1 логика RU (синтетика):", flush=True);   gen_p1_syn(em)
 print("П2-П4 трассы:", flush=True);               gen_chunk_patterns(em, load_wiki())
 print("П5 литература:", flush=True);              gen_p5(em)
