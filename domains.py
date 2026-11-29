@@ -9,7 +9,8 @@ import argparse, json, math, os, re, time
 import numpy as np
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-REG = f"{BASE}/deltas/registry.json"
+# Реестр: T3_REGISTRY (data-dir пользователя) > рядом с domains.py (бандл/dev).
+REG = os.environ.get("T3_REGISTRY", f"{BASE}/deltas/registry.json")
 
 WORD = re.compile(r"[а-яА-Яa-zA-Z0-9ёЁ]+")
 # сущности-якоря: номера документов (417-ПР, 105 УК РФ), имена, даты, код-идентификаторы
