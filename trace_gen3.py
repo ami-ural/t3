@@ -22,6 +22,11 @@ p.add_argument("--n3",    type=int, default=270000)   # P3 цепной синт
 p.add_argument("--n4",    type=int, default=80000)    # P4 дыра-гипотеза
 p.add_argument("--n5",    type=int, default=1450000)  # P5 литература (либрусек)
 p.add_argument("--n6",    type=int, default=62000)    # P6 диалоги (gm, весь запас)
+p.add_argument("--n_orca",   type=int, default=0)   # P1-RU orca-math-word-problems-200k-ru (добивка)
+p.add_argument("--n_omr",    type=int, default=0)   # P1 EN OpenMathReasoning CoT (добивка)
+p.add_argument("--n6b",      type=int, default=0)   # P6 диалоги ru_turbo_alpaca + ru_sharegpt_cleaned (добивка)
+p.add_argument("--n_ground", type=int, default=0)   # P2 Grounded-RAG-RU-v2 (добивка)
+p.add_argument("--n_mccme",  type=int, default=0)   # P1-RU МЦНМО (задачники, добивка)
 p.add_argument("--lit-step", type=int, default=150)
 p.add_argument("--seed", type=int, default=23)
 p.add_argument("--append", action="store_true", help="дописать в существующий пул (добивка до 3 млрд), не перезаписывать")
@@ -391,6 +396,127 @@ def gen_p6(em):
     print(f"P6: {made} трасс", flush=True)
 
 em = Emitter()
+
+# ---------- ДОБИВКА 30.11: новые источники (заказчик) ----------
+def gen_p1_orca_ru(em):
+    import pyarrow.parquet as pq
+    if not a.n_orca: return
+    made = 0
+    for f in sorted(glob.glob(f"{T3}/data/hf/d0rj__orca-math-word-problems-200k-ru/**/*.parquet", recursive=True)):
+        if made >= a.n_orca: break
+        for r in pq.read_table(f, columns=["question", "answer"]).to_pylist():
+            if made >= a.n_orca: break
+            q, s = (r.get("question") or "").strip(), (r.get("answer") or "").strip()
+            if len(q) < 30 or len(s) < 60 or cyr_frac(q) < 0.5: continue
+            if len(enc(q)) + len(enc(s)) > 1200: continue
+            em.emit(1, [STATE[1] + q, s], {"src": "orca_math_ru", "q": q[:100]})
+            made += 1
+    print(f"P1-RU orca: {made} трасс", flush=True)
+
+def gen_p1_omr(em):
+    import pyarrow.parquet as pq
+    if not a.n_omr: return
+    made = 0
+    for f in sorted(glob.glob(f"{T3}/data/hf/nvidia__OpenMathReasoning/**/*.parquet", recursive=True)):
+        if made >= a.n_omr: break
+        try:
+            rows = pq.read_table(f).to_pylist()
+        except Exception:
+            continue
+        for r in rows:
+            if made >= a.n_omr: break
+            q = (r.get("problem") or r.get("question") or "").strip()
+            s = (r.get("generated_solution") or r.get("solution") or r.get("cot") or "").strip()
+            s = s.replace("<think>", "").replace("</think>", "").strip()
+            if len(q) < 30 or len(s) < 60: continue
+            if len(enc(q)) + len(enc(s)) > 3000: continue
+            em.emit(1, [STATE[1] + q, s], {"src": "openmathreasoning", "q": q[:100]})
+            made += 1
+    print(f"P1 EN OpenMathReasoning: {made} трасс", flush=True)
+
+def gen_p6_turbo(em):
+    if not a.n6b: return
+    made = 0
+    # ru_turbo_alpaca: инструктивный альпака-формат
+    try:
+        import zstandard as zstd
+        p = f"{T3}/data/hf/IlyaGusev__ru_turbo_alpaca/ru_turbo_alpaca.jsonl.zst"
+        with open(p, 'rb') as fh:
+            raw = zstd.ZstdDecompressor().decompress(fh.read(), max_output_size=512*1024*1024)
+            for line in raw.decode('utf-8', 'ignore').splitlines():
+                if made >= a.n6b: break
+                try: r = json.loads(line)
+                except Exception: continue
+                ins = (r.get("instruction") or "").strip()
+                inp = (r.get("input") or "").strip()
+                out = (r.get("output") or "").strip()
+                q = ins + (("\n" + inp) if inp else "")
+                if len(q) < 20 or len(out) < 40 or cyr_frac(q + out) < 0.5: continue
+                body = f"Пользователь: {q}\nАссистент: {out}"
+                em.emit(6, [STATE[6] + body], {"src": "turbo_alpaca", "q": q[:100]})
+                made += 1
+    except Exception as e:
+        print(f"turbo_alpaca: пропуск ({e})", flush=True)
+    # ru_sharegpt_cleaned: conversations-формат
+    try:
+        p = f"{T3}/data/hf/IlyaGusev__ru_sharegpt_cleaned/ru_sharegpt_cleaned.jsonl"
+        with open(p, encoding='utf-8', errors='ignore') as fh:
+            for line in fh:
+                if made >= a.n6b: break
+                try: r = json.loads(line)
+                except Exception: continue
+                msgs = r.get("conversations") or r.get("messages") or []
+                if len(msgs) < 2: continue
+                parts = []
+                ok = True
+                for m in msgs[:6]:
+                    role = m.get("from") or m.get("role") or ""
+                    txt = (m.get("value") or m.get("content") or "").strip()
+                    if not txt or len(txt) > 8000: ok = False; break
+                    who = "Пользователь" if role.lower() in ("user","human") else "Ассистент"
+                    parts.append(f"{who}: {txt}")
+                if not ok or len(parts) < 2: continue
+                body = "\n".join(parts)
+                if cyr_frac(body) < 0.5: continue
+                em.emit(6, [STATE[6] + body], {"src": "sharegpt_ru", "q": parts[0][:100]})
+                made += 1
+    except Exception as e:
+        print(f"sharegpt: пропуск ({e})", flush=True)
+    print(f"P6 turbo/sharegpt: {made} трасс", flush=True)
+
+def gen_p2_grounded(em):
+    import pyarrow.parquet as pq
+    if not a.n_ground: return
+    made = 0
+    for f in sorted(glob.glob(f"{T3}/data/hf/Vikhrmodels__Grounded-RAG-RU-v2/**/*.parquet", recursive=True)):
+        if made >= a.n_ground: break
+        for r in pq.read_table(f).to_pylist():
+            if made >= a.n_ground: break
+            conv = r.get("conversation") or []
+            if len(conv) < 3: continue
+            sys_txt = (conv[0].get("content") or "")
+            q = (conv[1].get("content") or "").strip()
+            ans = (conv[2].get("content") or "").strip()
+            if len(q) < 20 or len(ans) < 40: continue
+            # документы из системного сообщения: берём тело после инструкции
+            docs = sys_txt
+            low = sys_txt.lower()
+            for marker in ("documents:", "документ", "контекст"):
+                i = low.find(marker)
+                if i >= 0:
+                    docs = sys_txt[i + len(marker):].strip(" :\n")
+                    break
+            docs = docs.strip()
+            if len(docs) < 100 or len(enc(docs)) > 900: continue
+            # оракул-запрос: первая фраза ответа (как в wiki P2)
+            qfetch = ans.split(".")[0][:120]
+            pieces = [STATE[2] + f"Восстановите факт: {q}",
+                      [FETCH] + enc(qfetch) + [FETCH_E],
+                      [MEMORY] + enc(docs) + [MEMORY_E],
+                      f"Ответ: {ans}"]
+            em.emit(2, pieces, {"src": "grounded_rag", "q": q[:100]})
+            made += 1
+    print(f"P2 Grounded-RAG: {made} трасс", flush=True)
 print("П1 логика EN (numina):", flush=True);      gen_p1(em)
 print("П1 логика RU (ru_reason):", flush=True);   gen_p1_ru(em)
 print("П1 логика RU (реальные датасеты):", flush=True); gen_p1_ru_real(em)
@@ -398,5 +524,39 @@ print("П1 логика RU (синтетика):", flush=True);   gen_p1_syn(em)
 print("П2-П4 трассы:", flush=True);               gen_chunk_patterns(em, load_wiki())
 print("П5 литература:", flush=True);              gen_p5(em)
 print("П6 диалоги:", flush=True);                 gen_p6(em)
+
+def gen_p1_mccme(em):
+    if not a.n_mccme: return
+    import re
+    p = f"{T3}/data/corpus/zzz8_mccme.txt"
+    try:
+        text = open(p, encoding="utf-8", errors="ignore").read()
+    except FileNotFoundError:
+        print("МЦНМО: zzz8_mccme.txt нет — пропуск", flush=True)
+        return
+    ARTIFACTS = ("/greaterorequalslant", "/lessorequalslant", "⁄", "˛", "P i=", "P j=")
+    made = 0
+    # блоки вида "N.M. текст ..." до следующего маркера
+    blocks = re.split(r"(?=\n\s*\d{1,2}\.\d{1,3}\.\s)", text)
+    rng.shuffle(blocks)
+    for b in blocks:
+        if made >= a.n_mccme: break
+        b = b.strip()
+        if len(b) < 250 or len(b) > 3200: continue
+        if cyr_frac(b) < 0.6: continue
+        if sum(b.count(x) for x in ARTIFACTS) > 1: continue
+        # отрезаем хвост оглавлений/указателей
+        if "Оглавление" in b[:60] or "Указатель" in b[:60]: continue
+        q_end = b.find(".", 20)
+        q = b[:q_end + 1].strip() if q_end > 20 else b[:120]
+        em.emit(1, [STATE[1] + b], {"src": "mccme", "q": q[:100]})
+        made += 1
+    print(f"P1-RU МЦНМО: {made} трасс", flush=True)
+
+print("П1-RU orca (добивка):", flush=True);         gen_p1_orca_ru(em)
+print("П1 EN OpenMathReasoning (добивка):", flush=True); gen_p1_omr(em)
+print("П6 turbo/sharegpt (добивка):", flush=True);  gen_p6_turbo(em)
+print("П2 Grounded-RAG (добивка):", flush=True);    gen_p2_grounded(em)
+print("П1-RU МЦНМО (добивка):", flush=True);      gen_p1_mccme(em)
 em.ids.close(); em.sizes.close(); em.meta.close()
 print(f"ГОТОВО: {em.n} трасс, {em.tok_total/1e9:.2f} млрд токенов -> {a.out}, {time.time()-T00:.0f}с", flush=True)
