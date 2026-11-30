@@ -1885,9 +1885,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
             // зафиксировать контрольные тензоры для чтения значений после compute
             g_t3_probe.clear();
-            static const char * names[] = {"embd", "norm-0", "Qcur-0", "Kcur-0", "Vcur-0", "attn_out-0",
-                                           "ffn_inp-0", "ffn_norm-0", "ffn_act-0", "ffn_out-0", "l_out-0",
-                                           "norm-1", "attn_out-1", "ffn_inp-1", "l_out-1", "out_ids"};
+            static const char * names[] = {"embd", "norm-8", "Qcur-8", "attn_out-8", "ffn_inp-8", "ffn_norm-8", "ffn_act-8", "l_out-8",
+                                           "norm-10", "Qcur-10", "attn_out-10", "l_out-10", "Qcur-11", "attn_out-11", "ffn_inp-11", "norm-12", "l_out-12", "norm-13", "l_out-13", "attn_out-36", "l_out-36", "out_ids"};
             for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
                 ggml_tensor * node = ggml_graph_node(gf, i);
                 for (size_t n = 0; n < sizeof(names)/sizeof(names[0]); ++n) {
@@ -2493,19 +2492,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 for (auto & pr : g_t3_probe) {
                     ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched.get(), pr.second);
                     if (!b) { fprintf(stderr, "[t3dbg] node %s: no backend\n", pr.first.c_str()); continue; }
-                    if (strcmp(pr.first.c_str(), "out_ids") == 0) {
-                        int32_t v[2] = {0};
-                        ggml_backend_tensor_get_async(b, pr.second, v, 0, std::min((size_t) sizeof(v), (size_t) ggml_nbytes(pr.second)));
+                }
+                if (getenv("T3_DUMP_NODES")) {
+                    for (auto & pr : g_t3_probe) {
+                        ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched.get(), pr.second);
+                        if (!b) continue;
+                        std::string nm = pr.first;
+                        for (auto & c : nm) if (c == '-') c = '_';
+                        std::string path = std::string("/tmp/t3node_") + nm + ".f32";
+                        std::vector<float> buf(ggml_nelements(pr.second));
+                        ggml_backend_tensor_get_async(b, pr.second, buf.data(), 0, ggml_nbytes(pr.second));
                         ggml_backend_synchronize(b);
-                        fprintf(stderr, "[t3dbg] node %-12s ne={%lld,%lld} = i32 %d %d\n", pr.first.c_str(),
-                                (long long) pr.second->ne[0], (long long) pr.second->ne[1], v[0], v[1]);
-                    } else {
-                        float v[4] = {0};
-                        ggml_backend_tensor_get_async(b, pr.second, v, 0, std::min((size_t) sizeof(v), (size_t) ggml_nbytes(pr.second)));
-                        ggml_backend_synchronize(b);
-                        fprintf(stderr, "[t3dbg] node %-12s ne={%lld,%lld} = %.6f %.6f %.6f %.6f\n", pr.first.c_str(),
-                                (long long) pr.second->ne[0], (long long) pr.second->ne[1], v[0], v[1], v[2], v[3]);
+                        FILE * f = fopen(path.c_str(), "wb");
+                        if (f) { fwrite(buf.data(), 4, buf.size(), f); fclose(f); }
                     }
+                    fprintf(stderr, "[t3dbg] nodes dumped\n");
                 }
                 {
                     ggml_tensor * t = ((llm_graph_result *) res)->get_embd();
@@ -3331,6 +3332,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
 llm_graph_cb llama_context::graph_get_cb() const {
     return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
+        if (getenv("T3_MARK")) ggml_set_output(cur); // T3-DEBUG: честные послойные чтения
         if (il >= 0) {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
