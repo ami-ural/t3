@@ -19,9 +19,10 @@ D, H, KV, HD, FF, L, V = 2560, 20, 4, 128, 7168, 38, 120000
 assert D == H * HD
 
 def unroll(b):
+    # БЛОК-МАЖОРНО, как в train_t3.py (z0=8, з1=30, 22 слоя ×3 подряд)
     if b < 8: return b
-    if b < 8 + 69: return 8 + (b - 8) % 23
-    return 31 + (b - 77)
+    if b < 8 + 66: return 8 + (b - 8) // 3
+    return 30 + (b - 74)
 
 def main():
     z = dict(mx.load(EXP).items())
@@ -61,18 +62,20 @@ def main():
 
     NL = NL_ENV
     for b in range(NL):
+        pb = unroll(b)                     # физический блок npz для логического слоя b
         pre = f"blocks.{b}"
-        qkv = get(f"{pre}.qkv.latent")            # npz [in=2560, out=3584]
+        psrc = f"blocks.{pb}"
+        qkv = get(f"{psrc}.qkv.latent")            # npz [in=2560, out=3584]
         add_f16(f"blk.{b}.attn_q.weight", qkv[:, 0:2560])      # срез по out -> [2560,2560]
         add_f16(f"blk.{b}.attn_k.weight", qkv[:, 2560:3072])
         add_f16(f"blk.{b}.attn_v.weight", qkv[:, 3072:3584])
-        add_f16(f"blk.{b}.attn_output.weight", get(f"{pre}.proj.latent"))
-        add_f16(f"blk.{b}.ffn_gate.weight", get(f"{pre}.gate.latent"))
-        add_f16(f"blk.{b}.ffn_up.weight", get(f"{pre}.up.latent"))
-        add_f16(f"blk.{b}.ffn_down.weight", get(f"{pre}.down.latent"))
-        add_f32(f"blk.{b}.attn_norm.weight", get(f"{pre}.ln1.weight"))
-        add_f32(f"blk.{b}.ffn_norm.weight", get(f"{pre}.ln2.weight"))
-        if b % 10 == 0: print(f"  блок {b}/38", flush=True)
+        add_f16(f"blk.{b}.attn_output.weight", get(f"{psrc}.proj.latent"))
+        add_f16(f"blk.{b}.ffn_gate.weight", get(f"{psrc}.gate.latent"))
+        add_f16(f"blk.{b}.ffn_up.weight", get(f"{psrc}.up.latent"))
+        add_f16(f"blk.{b}.ffn_down.weight", get(f"{psrc}.down.latent"))
+        add_f32(f"blk.{b}.attn_norm.weight", get(f"{psrc}.ln1.weight"))
+        add_f32(f"blk.{b}.ffn_norm.weight", get(f"{psrc}.ln2.weight"))
+        if b % 10 == 0: print(f"  блок {b}/{NL}", flush=True)
 
     emb = get("embed.weight")                      # npz уже [vocab=120000, 2560] — без транспонирования
     a = np.ascontiguousarray(emb).astype(np.float16)
