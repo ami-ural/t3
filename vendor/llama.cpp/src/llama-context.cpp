@@ -885,6 +885,7 @@ void llama_context::sched_reserve() {
         n_input_tensors_pp = this->n_input_tensors;
 
         graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+        fprintf(stderr, "[t3dbg] reserve pp: graph_has_logits=%d res=%p\n", (int) graph_has_logits, (void*) get_gf_res_reserve());
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes
@@ -2418,7 +2419,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        const bool _nrl = needs_raw_logits(ubatch, sampling.samplers);
+        fprintf(stderr, "[t3dbg] extract: logits.data=%p t_logits=%p n_outputs=%d nrl=%d\n",
+                (void*) logits.data, (void*) t_logits, (int) n_outputs, (int) _nrl);
+        if (logits.data && t_logits && n_outputs > 0 && _nrl) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -2429,6 +2433,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                ggml_backend_synchronize(backend_res);
+                fprintf(stderr, "[t3dbg] copied %d x n_vocab, logits_out[0..2] = %f %f %f\n",
+                        (int) n_outputs, logits_out[0], logits_out[1], logits_out[2]);
             }
         }
 

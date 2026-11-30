@@ -285,6 +285,9 @@ llama_model_t3::graph<embed>::graph(const llm_graph_params & params) : llm_graph
         cb(cur, "result_output", -1);
         res->t_logits = cur;
     }
+    fprintf(stderr, "[t3dbg] embed=%d n_layer_all=%u t_logits=%p inp_out_ids=%p n_outputs=%u\n",
+            (int) embed, (unsigned) hparams.n_layer_all, (void*) res->t_logits,
+            (void*) inp_out_ids, (unsigned) params.n_outputs);
 }
 
 template struct llama_model_t3::graph<false>;
