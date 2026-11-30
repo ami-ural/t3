@@ -1,3 +1,5 @@
+vendor/llama.cpp/build/
+vendor/llama.cpp/.cache/
 data/
 *.log
 __pycache__/
