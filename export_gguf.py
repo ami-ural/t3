@@ -64,7 +64,9 @@ def main():
 
     NL = NL_ENV
     for b in range(NL):
-        pb = unroll(b)                     # физический блок npz для логического слоя b
+        # анролл-маппинг ТОЛЬКО для физически развёрнутого файла (T3_NL>38);
+        # компактный луп-файл (38 блоков) кладёт blk.b <- npz.b 1:1 — иначе веса съезжают
+        pb = unroll(b) if NL > 38 else b
         pre = f"blocks.{b}"
         psrc = f"blocks.{pb}"
         qkv = get(f"{psrc}.qkv.latent")            # npz [in=2560, out=3584]
