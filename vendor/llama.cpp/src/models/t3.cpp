@@ -144,9 +144,12 @@ int32_t llama_model_t3::capsule_load(const std::string & path) {
 
     ggml_backend_dev_t dev = devices.empty() ? nullptr : devices[0].dev;
     if (!dev) return -6;
+    fprintf(stderr, "[capsule] dbg: staging %zu tensors, ctx %p, dev %s\n", staging.size(), (void*) cap.ctx.get(), ggml_backend_dev_name(dev));
     cap.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(dev)));
+    fprintf(stderr, "[capsule] dbg: allocated buf %p\n", (void*) cap.buf.get());
     if (!cap.buf) { capsule_clear(); return -5; }
     for (auto & kv : staging) ggml_backend_tensor_set(kv.first, kv.second.data(), 0, ggml_nbytes(kv.first));
+    fprintf(stderr, "[capsule] dbg: staging written\n");
     // диагностика: прочитать обратно первые значения A первого слота
     {
         float dbg[4] = {0};

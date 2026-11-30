@@ -230,6 +230,7 @@ static bool model_load(const std::string & path, uint32_t n_ctx, int ngl) {
     if (!T.model) return false;
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = n_ctx; cp.n_batch = n_ctx;
+    cp.op_offload = false; // T3: один бэкенд, без split-графа (обрыв копии inpL на границе embd->слой0)
     T.ctx = llama_init_from_model(T.model, cp);
     if (!T.ctx) return false;
     T.vocab = llama_model_get_vocab(T.model);

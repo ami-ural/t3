@@ -22,6 +22,10 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <vector>
+
+// T3-DEBUG: контрольные тензоры графа для чтения значений после compute (временная диагностика)
+static std::vector<std::pair<std::string, ggml_tensor *>> g_t3_probe;
 
 //
 // llama_context
@@ -1854,6 +1858,45 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         gf = model.build_graph(gparams);
 
+        // T3-DEBUG: дамп графа + цепочка производителей логитов (временная диагностика)
+        if (const char * dp = getenv("T3_DOT")) {
+            ggml_graph_dump_dot(gf, NULL, dp);
+            auto * tl = res->get_logits();
+            fprintf(stderr, "[t3dbg] dot -> %s, nodes = %d, t_logits = %p\n", dp, ggml_graph_n_nodes(gf), (void*) tl);
+            for (int i = ggml_graph_n_nodes(gf) - 1; i >= 0; --i) {
+                ggml_tensor * node = ggml_graph_node(gf, i);
+                if (node != tl) continue;
+                fprintf(stderr, "[t3dbg] logits node #%d op=%s name='%s' ne={%lld,%lld}\n",
+                        i, ggml_op_name(node->op), node->name,
+                        (long long) node->ne[0], (long long) node->ne[1]);
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    ggml_tensor * s = node->src[j];
+                    if (!s) continue;
+                    fprintf(stderr, "[t3dbg]   src[%d] op=%-8s name='%s' ne={%lld,%lld}\n", j,
+                            ggml_op_name(s->op), s->name, (long long) s->ne[0], (long long) s->ne[1]);
+                    for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                        ggml_tensor * s2 = s->src[k];
+                        if (!s2) continue;
+                        fprintf(stderr, "[t3dbg]     src[%d][%d] op=%-8s name='%s' ne={%lld,%lld}\n", j, k,
+                                ggml_op_name(s2->op), s2->name, (long long) s2->ne[0], (long long) s2->ne[1]);
+                    }
+                }
+                break;
+            }
+            // зафиксировать контрольные тензоры для чтения значений после compute
+            g_t3_probe.clear();
+            static const char * names[] = {"embd", "norm-0", "Qcur-0", "Kcur-0", "Vcur-0", "attn_out-0",
+                                           "ffn_inp-0", "ffn_norm-0", "ffn_act-0", "ffn_out-0", "l_out-0",
+                                           "norm-1", "attn_out-1", "ffn_inp-1", "l_out-1", "out_ids"};
+            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                ggml_tensor * node = ggml_graph_node(gf, i);
+                for (size_t n = 0; n < sizeof(names)/sizeof(names[0]); ++n) {
+                    if (strcmp(node->name, names[n]) == 0) g_t3_probe.emplace_back(names[n], node);
+                }
+            }
+            fprintf(stderr, "[t3dbg] probe tensors: %zu\n", g_t3_probe.size());
+        }
+
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
         if (!gf) {
@@ -2436,6 +2479,47 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 ggml_backend_synchronize(backend_res);
                 fprintf(stderr, "[t3dbg] copied %d x n_vocab, logits_out[0..2] = %f %f %f\n",
                         (int) n_outputs, logits_out[0], logits_out[1], logits_out[2]);
+                for (int il : {0, 1, 8, 37, 38, 73, 74, 81}) {
+                    ggml_tensor * t = ((llm_graph_result *) res)->get_layer_inp(il);
+                    if (!t) { fprintf(stderr, "[t3dbg] layer_inp[%d] = null\n", il); continue; }
+                    ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                    if (!b) { fprintf(stderr, "[t3dbg] layer_inp[%d] no backend\n", il); continue; }
+                    float v[4] = {0};
+                    ggml_backend_tensor_get_async(b, t, v, 0, std::min((size_t) sizeof(v), (size_t) ggml_nbytes(t)));
+                    ggml_backend_synchronize(b);
+                    fprintf(stderr, "[t3dbg] layer_inp[%d] '%s' ne={%lld,%lld} = %.6f %.6f %.6f %.6f\n",
+                            il, t->name, (long long) t->ne[0], (long long) t->ne[1], v[0], v[1], v[2], v[3]);
+                }
+                for (auto & pr : g_t3_probe) {
+                    ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched.get(), pr.second);
+                    if (!b) { fprintf(stderr, "[t3dbg] node %s: no backend\n", pr.first.c_str()); continue; }
+                    if (strcmp(pr.first.c_str(), "out_ids") == 0) {
+                        int32_t v[2] = {0};
+                        ggml_backend_tensor_get_async(b, pr.second, v, 0, std::min((size_t) sizeof(v), (size_t) ggml_nbytes(pr.second)));
+                        ggml_backend_synchronize(b);
+                        fprintf(stderr, "[t3dbg] node %-12s ne={%lld,%lld} = i32 %d %d\n", pr.first.c_str(),
+                                (long long) pr.second->ne[0], (long long) pr.second->ne[1], v[0], v[1]);
+                    } else {
+                        float v[4] = {0};
+                        ggml_backend_tensor_get_async(b, pr.second, v, 0, std::min((size_t) sizeof(v), (size_t) ggml_nbytes(pr.second)));
+                        ggml_backend_synchronize(b);
+                        fprintf(stderr, "[t3dbg] node %-12s ne={%lld,%lld} = %.6f %.6f %.6f %.6f\n", pr.first.c_str(),
+                                (long long) pr.second->ne[0], (long long) pr.second->ne[1], v[0], v[1], v[2], v[3]);
+                    }
+                }
+                {
+                    ggml_tensor * t = ((llm_graph_result *) res)->get_embd();
+                    if (t) {
+                        ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                        float v[4] = {0};
+                        if (b) {
+                            ggml_backend_tensor_get_async(b, t, v, 0, std::min((size_t) sizeof(v), (size_t) ggml_nbytes(t)));
+                            ggml_backend_synchronize(b);
+                        }
+                        fprintf(stderr, "[t3dbg] t_embd '%s' ne={%lld,%lld} = %.6f %.6f %.6f %.6f\n",
+                                t->name, (long long) t->ne[0], (long long) t->ne[1], v[0], v[1], v[2], v[3]);
+                    }
+                }
             }
         }
 

@@ -199,8 +199,8 @@ struct llama_model_t3 : public llama_model_base {
     //   cap_b[z][mat] — ggml тензор {rank, N} f16, alpha_B вшита в столбцы
     // Применение в графе: y += cap_b @ (cap_a @ x)  (два mul_mat + add)
     struct capsule_slots {
-        ggml_tensor * a[64][3] = {};
-        ggml_tensor * b[64][3] = {};
+        ggml_tensor * a[128][3] = {};   // индекс = физ. блок (unrolled до 82+), не слой npz
+        ggml_tensor * b[128][3] = {};
         bool active = false;
         std::string domain;
         ggml_context_ptr ctx;
