@@ -1,0 +1,29 @@
+{
+ "rank": 16,
+ "layers": [
+  15,
+  16,
+  17,
+  18,
+  19,
+  20,
+  21,
+  22,
+  23,
+  24,
+  25,
+  26,
+  27,
+  28
+ ],
+ "lr": 0.001,
+ "steps": 400,
+ "base_step": 575,
+ "doc_tokens": 71308,
+ "mask_frac": 0.0,
+ "seed": 1,
+ "ste": true,
+ "loop3": true,
+ "bytes": 2162518,
+ "packed": true
+}
