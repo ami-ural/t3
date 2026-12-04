@@ -12,6 +12,7 @@
 - `data/` — корпус, traces_v3, шарды, сторы. `tokenizers/bpe_117k/` — словарь.
 
 **Экспорт модели в GGUF (рабочий):**
+- `export_model.sh` — **одна команда**: чекпоинт → GGUF (внутри гоняет export_ternary + export_gguf, CPU, ~35с).
 - `export_ternary.py` — чекпоинт (латенты) → `ternary_export.npz` (тернарные веса fp16).
 - `export_gguf.py` — npz → GGUF (arch=t3, нативный луп, BOS+токенизатор). Аргумент 2 = passes (3 = боевой луп, 1 = однопроходный).
 - `export_capsule_packed.py` — капсула npz → `.t3cap` (T3CAP02, 2 бит/вес).
@@ -44,9 +45,10 @@
 ```bash
 PY=/Users/roman/Резонанс/.venv312/bin/python
 
-# 1. Экспорт модели (свежий чекпоинт -> GGUF)
-$PY export_ternary.py                                    # чекпоинт -> ternary_export.npz
-$PY export_gguf.py checkpoints/t3_v2/t3-native.gguf 3    # -> GGUF (луп ×3); '1' = однопроходный
+# 1. Экспорт модели (свежий чекпоинт -> GGUF) ОДНОЙ командой
+./export_model.sh          # -> checkpoints/t3_v2/t3-native.gguf (passes=3, боевой луп)
+./export_model.sh 1        # passes=1 (однопроходный); второй аргумент = свой путь
+# (внутри: export_ternary.py -> export_gguf.py, CPU-форсированно, тренер не трогает)
 
 # 2. Запечь капсулу домена
 $PY delta_lab.py bake --doc delta_docs/doc417.txt --steps 250 --ste --pack --maxratio 0 \
