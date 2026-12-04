@@ -674,6 +674,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["bake", "probe", "synthesize", "capacity"])
     ap.add_argument("--doc", default=None, help="файл документа (default: встроенный)")
+    ap.add_argument("--bg-doc", default=None, help="bake: фоновый документ БЕЗ капсулы (отрицательные примеры)")
+    ap.add_argument("--qa-frac", type=float, default=0.3, help="bake: доля QA-пар в батче")
+    ap.add_argument("--bg-frac", type=float, default=0.2, help="bake: доля фонового текста без капсулы")
     ap.add_argument("--steps", type=int, default=200)
     ap.add_argument("--rank", type=int, default=16)
     ap.add_argument("--lr", type=float, default=1e-3)
@@ -729,11 +732,41 @@ def main():
         loss_g = mx.value_and_grad(lambda g, x: lm_loss(model, x, g.d))
         opt = optim.Adam(learning_rate=a.lr, betas=(0.9, 0.95))
         opt.init(group.parameters())
+        # --- QA-пары из пунктов документа (учим отвечать ПО СУТИ, не с пункта 1) ---
+        import re as _re
+        qa_ids = []
+        for it in _re.findall(r"(?m)^\d+\.\s+(.+?)(?=^\d+\.\s|\Z)", doc, _re.S):
+            it1 = " ".join(it.split())
+            low = it1.lower()
+            q = None
+            if "штраф" in low: q = "Какой штраф установлен документом?"
+            elif "ставк" in low: q = "Какая ставка установлена документом?"
+            elif "срок рассмотрения" in low: q = "Какой срок рассмотрения обращения установлен?"
+            elif "срок действия" in low: q = "Какой срок действия установлен?"
+            elif "вступает в силу" in low: q = "Когда документ вступает в силу?"
+            elif "ответственным органом" in low or "проводит" in low: q = "Какой орган ответственен по документу?"
+            elif "стоимость" in low: q = "Какова стоимость по документу?"
+            if q:
+                qa_ids.append((tok.encode(q).ids, tok.encode(it1).ids + [1]))
+        bg_ids = tok.encode(open(a.bg_doc, encoding="utf-8").read()).ids + [1] if a.bg_doc else []
+        if qa_ids:
+            print(f"QA-пар: {len(qa_ids)}, фоновый текст: {len(bg_ids)} токенов", flush=True)
+        neg_g = mx.value_and_grad(lambda g2, xx: mx.mean((t3_fwd(model, xx, g2.d) - t3_fwd(model, xx)) ** 2))
         t0 = time.time()
         for s in range(a.steps):
-            off = rng.randrange(0, max(1, len(ids) - W))
-            x = mx.array([ids[off:off + W]])
-            L, g = loss_g(group, x)
+            r = rng.random()
+            if r < a.qa_frac and qa_ids:
+                q, an = qa_ids[rng.randrange(len(qa_ids))]
+                x = mx.array([(q + an)[-W:]])
+                L, g = loss_g(group, x)
+            elif r < a.qa_frac + a.bg_frac and bg_ids:
+                off = rng.randrange(0, max(1, len(bg_ids) - W))
+                x = mx.array([bg_ids[off:off + W]])
+                L, g = neg_g(group, x)   # фон без капсулы: возмущение выхода -> 0
+            else:
+                off = rng.randrange(0, max(1, len(ids) - W))
+                x = mx.array([ids[off:off + W]])
+                L, g = loss_g(group, x)
             opt.update(group, g)
             mx.eval(group.parameters(), L)
             if a.maxratio > 0 and (s + 1) % 10 == 0:

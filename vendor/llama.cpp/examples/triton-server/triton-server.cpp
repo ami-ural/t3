@@ -188,8 +188,8 @@ struct DomainReg {
         ok = !doms.empty();
         return true;
     }
-    // BM25 по карточкам; возвращает индекс домена или -1
-    int search(const std::vector<std::string> & q) {
+    // BM25 по карточкам; возвращает индекс домена или -1; bs — скор победителя
+    int search(const std::vector<std::string> & q, float * bs_out = nullptr) {
         if (!ok) return -1;
         int best = -1; float bs = 0;
         const int N = (int) doms.size();
@@ -205,6 +205,7 @@ struct DomainReg {
             }
             if (s > bs) { bs = s; best = i; }
         }
+        if (bs_out) *bs_out = bs;
         return best;
     }
 };
@@ -219,6 +220,7 @@ struct Triton {
     llama_pos n_cur = 0;
     std::mutex mu;
     std::string active_domain;   // путь активной капсулы (внутреннее сравнение)
+    float guided_min = 1.5f;     // порог BM25 для guided (ниже — сброс домена, чистый ствол)
     std::string active_name;     // имя домена для ответов API
 };
 static Triton T;
@@ -228,6 +230,7 @@ static bool model_load(const std::string & path, uint32_t n_ctx, int ngl) {
     mp.n_gpu_layers = ngl;
     T.model = llama_model_load_from_file(path.c_str(), mp);
     if (!T.model) return false;
+    llama_t3_capsule_init(T.model);   // нулевые слоты капсул ДО резерва графа -> swap без пересборки
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = n_ctx; cp.n_batch = n_ctx;
     cp.op_offload = false; // T3: один бэкенд, без split-графа (обрыв копии inpL на границе embd->слой0)
@@ -294,6 +297,10 @@ static bool capsule_swap(const std::string & path) {
 
 // история токенов текущего диалога — для ре-префилла при смене домена
 static std::vector<llama_token> g_hist;
+// двухуровневая память сессии (решение заказчика 30.11): капсула живёт ТОЛЬКО на время ответа,
+// отработанный Q+A накапливается в истории сессии; слои 15-28 между ходами стерильны.
+static std::map<std::string, std::vector<llama_token>> g_sessions;
+static const size_t HIST_MAX = 3500;   // бюджет истории; вытесненное уточнение уйдёт в fetch
 
 static bool domain_swap_by_name(int dom_idx) {
     if (dom_idx < 0) return false;
@@ -305,25 +312,42 @@ static bool domain_swap_by_name(int dom_idx) {
 }
 
 static std::string generate(const std::string & prompt, int max_tok, float temp, int top_k,
-                            bool guided, std::string & prov) {
+                            bool guided, std::string & prov, const std::string & session) {
     std::lock_guard<std::mutex> lk(T.mu);
     prov.clear();
     llama_memory_clear(llama_get_memory(T.ctx), true);
     T.n_cur = 0;
 
-    // GUIDED пре-фетч: домен ищем ДО генерации, капсула активна с первого токена
+    // GUIDED пре-фетч: домен ищем ДО генерации, капсула активна с первого токена.
+    // Жёсткий порог BM25 (калибровка 30.11: истинные домены 2.3-7.0, ложные ~1.1):
+    // скор ниже порога -> капсула ВЫГРУЖАЕТСЯ, запрос идёт на чистый ствол.
     if (guided && T.reg.ok) {
-        int d = T.reg.search(query_terms(prompt));
-        if (d >= 0 && domain_swap_by_name(d))
-            prov += "{\"guided\": \"" + T.reg.doms[d].name + "\"},";
+        float bs = 0;
+        int d = T.reg.search(query_terms(prompt), &bs);
+        if (d >= 0 && bs >= T.guided_min) {
+            if (domain_swap_by_name(d))
+                prov += "{\"guided\": \"" + T.reg.doms[d].name + "\"},";
+        } else if (!T.active_domain.empty()) {
+            capsule_swap_locked("");   // нерелевантный запрос: сброс домена
+            g_hist.clear();
+            prov += "{\"cleared\": \"below_threshold\"},";
+        }
     }
 
-    const int n_prompt = -llama_tokenize(T.vocab, prompt.c_str(), (int) prompt.size(), nullptr, 0, true, true);
+    // роутинг-прайм: капсула активна -> направляем state-блок модели в режим ответа из домена
+    // (факт/диск), иначе незрелый роутер метит вопрос как "язык/веса" и игнорирует капсулу.
+    std::string full = prompt;
+    if (!T.active_domain.empty()) full += " [ст: тип=факт; опора=диск; риск=низ] Ответ:";
+
+    const int n_prompt = -llama_tokenize(T.vocab, full.c_str(), (int) full.size(), nullptr, 0, true, true);
     std::vector<llama_token> ptoks(n_prompt);
-    llama_tokenize(T.vocab, prompt.c_str(), (int) prompt.size(), ptoks.data(), n_prompt, true, true);
-    g_hist = ptoks;
-    if (!eval_tokens(ptoks.data(), n_prompt, 0, true)) return "[decode error]";
-    T.n_cur = n_prompt;
+    llama_tokenize(T.vocab, full.c_str(), (int) full.size(), ptoks.data(), n_prompt, true, true);
+    // ход = история сессии + новый вопрос (префилл чистого ствола каждый ход)
+    std::vector<llama_token> base = g_sessions[session];
+    g_hist = base;
+    g_hist.insert(g_hist.end(), ptoks.begin(), ptoks.end());
+    if (!eval_tokens(g_hist.data(), (int) g_hist.size(), 0, true)) return "[decode error]";
+    T.n_cur = (llama_pos) g_hist.size();
 
     uint32_t seed = (uint32_t) (std::chrono::high_resolution_clock::now().time_since_epoch().count());
     llama_sampler * smpl = make_sampler(temp, top_k, seed);
@@ -397,6 +421,14 @@ static std::string generate(const std::string & prompt, int max_tok, float temp,
     }
     llama_sampler_free(smpl);
     if (!prov.empty()) prov.pop_back();
+    // двухуровневая память: капсула отработала ход -> выгрузка; ответ остаётся в истории сессии
+    if (!T.active_domain.empty()) {
+        capsule_swap_locked("");
+        prov += prov.empty() ? "" : ",";
+        prov += "{\"capsule_unloaded\": true}";
+    }
+    if (g_hist.size() > HIST_MAX) g_hist.erase(g_hist.begin(), g_hist.end() - HIST_MAX);
+    g_sessions[session] = g_hist;
     return out;
 }
 
@@ -423,6 +455,7 @@ int main(int argc, char ** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "-m" && i+1 < argc) model_path = argv[++i];
+        else if (a == "--guided-min" && i+1 < argc) T.guided_min = std::atof(argv[++i]);
         else if (a == "--port" && i+1 < argc) port = std::atoi(argv[++i]);
         else if (a == "-ngl" && i+1 < argc) ngl = std::atoi(argv[++i]);
         else if (a == "-c" && i+1 < argc) n_ctx = (uint32_t) std::atoi(argv[++i]);
@@ -451,13 +484,14 @@ int main(int argc, char ** argv) {
         float temp = jv(req.body, "temp").empty() ? 0.f : std::stof(jv(req.body, "temp"));
         int top_k = jv(req.body, "top_k").empty() ? 0 : std::stoi(jv(req.body, "top_k"));
         std::string prov;
-        std::string ans = generate(q.empty() ? "..." : q, 200, temp, top_k, true, prov);
+        std::string sess = jv(req.body, "session_id");
+        std::string ans = generate(q.empty() ? "..." : q, 200, temp, top_k, true, prov, sess);
         res.set_content("{\"answer\": \"" + jesc(ans) + "\", \"provenance\": [" + prov + "], \"domain\": \"" + T.active_name + "\"}", "application/json");
     });
     svr.Post("/think", [](const httplib::Request & req, httplib::Response & res) {
         std::string ctx = jv(req.body, "context");
         std::string prov;
-        std::string ans = generate(ctx + "\n\nДействие (JSON): ", 160, 0.f, 0, true, prov);
+        std::string ans = generate(ctx + "\n\nДействие (JSON): ", 160, 0.f, 0, true, prov, "");
         res.set_content("{\"action\": \"" + jesc(ans) + "\"}", "application/json");
     });
     svr.Post("/capsule", [](const httplib::Request & req, httplib::Response & res) {

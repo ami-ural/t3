@@ -769,6 +769,7 @@ extern "C" {
     // Применяются в графе t3 (слои capsule_z0..z1, все проходы лупа). 0 = ок.
     LLAMA_API int32_t llama_t3_capsule_load(struct llama_model * model, const char * path);
     LLAMA_API void    llama_t3_capsule_clear(struct llama_model * model);
+    LLAMA_API void    llama_t3_capsule_init(struct llama_model * model);
 
     LLAMA_API int32_t llama_set_adapter_cvec(
             struct llama_context * ctx,

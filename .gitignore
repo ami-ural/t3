@@ -8,3 +8,6 @@ checkpoints/
 data/taiga/
 deltas/
 t3build/
+.aider*
+Временное/
+*.pid

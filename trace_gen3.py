@@ -27,6 +27,7 @@ p.add_argument("--n_omr",    type=int, default=0)   # P1 EN OpenMathReasoning Co
 p.add_argument("--n6b",      type=int, default=0)   # P6 диалоги ru_turbo_alpaca + ru_sharegpt_cleaned (добивка)
 p.add_argument("--n_ground", type=int, default=0)   # P2 Grounded-RAG-RU-v2 (добивка)
 p.add_argument("--n_mccme",  type=int, default=0)   # P1-RU МЦНМО (задачники, добивка)
+p.add_argument("--n5b", type=int, default=0)   # P5 ru_classics (добивка канона)
 p.add_argument("--lit-step", type=int, default=150)
 p.add_argument("--seed", type=int, default=23)
 p.add_argument("--append", action="store_true", help="дописать в существующий пул (добивка до 3 млрд), не перезаписывать")
@@ -557,6 +558,36 @@ print("П1-RU orca (добивка):", flush=True);         gen_p1_orca_ru(em)
 print("П1 EN OpenMathReasoning (добивка):", flush=True); gen_p1_omr(em)
 print("П6 turbo/sharegpt (добивка):", flush=True);  gen_p6_turbo(em)
 print("П2 Grounded-RAG (добивка):", flush=True);    gen_p2_grounded(em)
+
+def gen_p5b_classics(em):
+    if not a.n5b: return
+    path = f"{T3}/data/corpus/zzz2_ru_classics.txt"
+    buf = []
+    made = 0
+    CTX, CONT, STEP = 170, 110, a.lit_step
+    NEED = CTX + CONT + 100
+    try:
+        f = open(path, encoding="utf-8", errors="ignore")
+    except FileNotFoundError:
+        print("ru_classics: файла нет — пропуск", flush=True)
+        return
+    with f:
+        for line in f:
+            w = line.split()
+            if not w: continue
+            buf.extend(w)
+            if len(buf) >= NEED:
+                i = rng.randrange(0, len(buf) - CTX - CONT)
+                ctx = " ".join(buf[i:i + CTX]); cont = " ".join(buf[i + CTX:i + CTX + CONT])
+                if len(ctx) > 400 and len(cont) > 200 and cyr_frac(ctx) > 0.5:
+                    em.emit(5, [STATE[5] + "Продолжите текст.\n" + ctx, cont],
+                            {"src": "ru_classics", "q": ctx[:100]})
+                    made += 1
+                    if made >= a.n5b: break
+                del buf[:STEP]
+    print(f"P5 ru_classics: {made} трасс", flush=True)
+
 print("П1-RU МЦНМО (добивка):", flush=True);      gen_p1_mccme(em)
+print("P5 ru_classics (добивка):", flush=True);     gen_p5b_classics(em)
 em.ids.close(); em.sizes.close(); em.meta.close()
 print(f"ГОТОВО: {em.n} трасс, {em.tok_total/1e9:.2f} млрд токенов -> {a.out}, {time.time()-T00:.0f}с", flush=True)

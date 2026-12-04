@@ -53,7 +53,8 @@ int main(int argc, char ** argv) {
     cp.op_offload = false; // T3: один бэкенд, без split-графа (обрыв копии inpL на границе embd->слой0)
     llama_context * ctx = llama_init_from_model(model, cp);
     if (!ctx) { fprintf(stderr, "ctx init failed\n"); return 4; }
-    for (uint32_t il = 0; il < 82; ++il) llama_set_embeddings_layer_inp(ctx, il, true); // T3: живые послойные пробы
+    const int32_t n_layer = llama_model_n_layer(model);
+    for (int32_t il = 0; il < n_layer; ++il) llama_set_embeddings_layer_inp(ctx, il, true); // T3: живые послойные пробы
 
     llama_batch_ext * batch = llama_batch_ext_init(ctx);
     for (size_t i = 0; i < ids.size(); ++i) {

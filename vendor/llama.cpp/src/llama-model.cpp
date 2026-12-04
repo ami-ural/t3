@@ -3754,6 +3754,11 @@ void llama_t3_capsule_clear(struct llama_model * model) {
     static_cast<llama_model_t3 *>(model)->capsule_clear();
 }
 
+void llama_t3_capsule_init(struct llama_model * model) {
+    if (model->arch != LLM_ARCH_T3) return;
+    static_cast<llama_model_t3 *>(model)->capsule_init();
+}
+
 llama_rope_type llama_model_rope_type(const llama_model * model) {
     switch (model->arch) {
         // these models do not use RoPE

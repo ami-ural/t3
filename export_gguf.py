@@ -109,6 +109,7 @@ def main():
     w.add_token_types(types)
     w.add_unk_token_id(0)
     w.add_bos_token_id(0)   # <|bos|>=0 по словарю bpe_117k (было 1 — конфликт с eos)
+    w.add_add_bos_token(True)   # сервер/llama.cpp: подставлять BOS в начало (модель обучена с BOS в окне)
     w.add_eos_token_id(1)   # <|eos|>=1
     pairs = []
     for m in merges:
@@ -117,7 +118,7 @@ def main():
         else:
             a, c = m[0], m[1]
         if a in vocab and c in vocab:
-            pairs.append(f"{vocab[a]} {vocab[c]}")
+            pairs.append(f"{a} {c}")   # llama.cpp ждёт merges строками токенов, не id
     w.add_token_merges(pairs)
     print(f"  токенов {len(toks_b)}, мержей {len(pairs)}")
 

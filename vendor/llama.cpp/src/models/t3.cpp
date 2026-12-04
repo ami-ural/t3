@@ -93,8 +93,40 @@ static inline float t3_h2f(uint16_t h) {
     float r; memcpy(&r, &u, 4); return r;
 }
 
+void llama_model_t3::capsule_init() {
+    if (cap.allocated) return;
+    const int64_t D = hparams.n_embd, FF = (int64_t) hparams.n_ff(0);
+    const int64_t r = capsule_rank;
+    ggml_init_params iparams = { /*.mem_size*/ (size_t)64*1024*1024, /*.mem_buffer*/ nullptr, /*.no_alloc*/ true };
+    cap.ctx.reset(ggml_init(iparams));
+    ggml_context * ctx = cap.ctx.get();
+    for (uint32_t z = capsule_z0; z < capsule_z1; ++z) {
+        for (int mat = 0; mat < 3; ++mat) {
+            const int64_t K = (mat == 2) ? FF : D;
+            const int64_t N = (mat == 2) ? D : FF;
+            cap.a[z][mat] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, r);
+            cap.b[z][mat] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, N);
+        }
+    }
+    ggml_backend_dev_t dev = devices.empty() ? nullptr : devices[0].dev;
+    if (!dev) return;
+    cap.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(dev)));
+    if (!cap.buf) return;
+    // занулить все слоты: A=0 -> B(A(x))=0 -> капсула в графе, но без эффекта
+    for (uint32_t z = capsule_z0; z < capsule_z1; ++z) {
+        for (int mat = 0; mat < 3; ++mat) {
+            std::vector<float> za((size_t) ggml_nelements(cap.a[z][mat]), 0.0f);
+            std::vector<float> zb((size_t) ggml_nelements(cap.b[z][mat]), 0.0f);
+            ggml_backend_tensor_set(cap.a[z][mat], za.data(), 0, ggml_nbytes(cap.a[z][mat]));
+            ggml_backend_tensor_set(cap.b[z][mat], zb.data(), 0, ggml_nbytes(cap.b[z][mat]));
+        }
+    }
+    cap.allocated = true;
+}
+
 int32_t llama_model_t3::capsule_load(const std::string & path) {
-    capsule_clear();
+    capsule_init();                       // слоты должны быть в графе с момента резерва
+    if (!cap.allocated) return -6;
     FILE * f = fopen(path.c_str(), "rb");
     if (!f) return -1;
     auto rd = [&](void * dst, size_t n) { return fread(dst, 1, n, f) == n; };
@@ -104,11 +136,6 @@ int32_t llama_model_t3::capsule_load(const std::string & path) {
 
     const int64_t D = hparams.n_embd, FF = (int64_t) hparams.n_ff(0);
     const int64_t r = rank;
-    std::map<ggml_tensor *, std::vector<float>> staging;
-
-    ggml_init_params iparams = { /*.mem_size*/ (size_t)64*1024*1024, /*.mem_buffer*/ nullptr, /*.no_alloc*/ true };
-    cap.ctx.reset(ggml_init(iparams));
-    ggml_context * ctx = cap.ctx.get();
 
     for (uint32_t e = 0; e < nl; ++e) {
         const uint32_t z = capsule_z0 + e;
@@ -121,14 +148,8 @@ int32_t llama_model_t3::capsule_load(const std::string & path) {
                 !rd(pk_b.data(), pk_b.size()) || !rd(al_b.data(), N*2)) { fclose(f); capsule_clear(); return -4; }
 
             // A {K, r}: a[k,j] = alpha_A[j] * code[j,k];  B {r, N}: b[j,n] = alpha_B[n] * code[j,n]
-            // F32 (не F16): staging ниже в float и ggml_backend_tensor_set копирует сырые байты без конверсии
-            ggml_tensor * A = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, r);
-            ggml_tensor * B = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, N);
-            cap.a[z][mat] = A; cap.b[z][mat] = B;
-
+            // ggml-раскладка: у {K, r} ось K быстрейшая -> k + j*K; у {r, N} -> j + n*r
             std::vector<float> fa((size_t)K * r), fb((size_t)r * N);
-            // ggml-раскладка: у тензора {K, r} ось K быстрейшая -> индекс k + j*K;
-            // у {r, N} быстрейшая r -> j + n*r. tensor_set копирует байты как есть.
             for (int64_t j = 0; j < r; ++j) {
                 const float aa = t3_h2f(al_a[j]);
                 for (int64_t k = 0; k < K; ++k)
@@ -136,39 +157,27 @@ int32_t llama_model_t3::capsule_load(const std::string & path) {
                 for (int64_t n = 0; n < N; ++n)
                     fb[(size_t)j + (size_t)n * r] = t3_h2f(al_b[n]) * ((float)((pk_b[(size_t)j * (N/4) + n/4] >> (2*(n&3))) & 3) - 1.0f);
             }
-            staging[A] = std::move(fa);
-            staging[B] = std::move(fb);
+            ggml_backend_tensor_set(cap.a[z][mat], fa.data(), 0, ggml_nbytes(cap.a[z][mat]));
+            ggml_backend_tensor_set(cap.b[z][mat], fb.data(), 0, ggml_nbytes(cap.b[z][mat]));
         }
     }
     fclose(f);
-
-    ggml_backend_dev_t dev = devices.empty() ? nullptr : devices[0].dev;
-    if (!dev) return -6;
-    fprintf(stderr, "[capsule] dbg: staging %zu tensors, ctx %p, dev %s\n", staging.size(), (void*) cap.ctx.get(), ggml_backend_dev_name(dev));
-    cap.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(dev)));
-    fprintf(stderr, "[capsule] dbg: allocated buf %p\n", (void*) cap.buf.get());
-    if (!cap.buf) { capsule_clear(); return -5; }
-    for (auto & kv : staging) ggml_backend_tensor_set(kv.first, kv.second.data(), 0, ggml_nbytes(kv.first));
-    fprintf(stderr, "[capsule] dbg: staging written\n");
-    // диагностика: прочитать обратно первые значения A первого слота
-    {
-        float dbg[4] = {0};
-        ggml_backend_tensor_get(cap.a[capsule_z0][0], dbg, 0, sizeof(dbg));
-        fprintf(stderr, "[capsule] A(layer%d,mat0)[0..3] = %.6f %.6f %.6f %.6f | staging %.6f %.6f %.6f %.6f\n",
-                capsule_z0, dbg[0], dbg[1], dbg[2], dbg[3],
-                staging[cap.a[capsule_z0][0]][0], staging[cap.a[capsule_z0][0]][1],
-                staging[cap.a[capsule_z0][0]][2], staging[cap.a[capsule_z0][0]][3]);
-    }
     cap.active = true;
     cap.domain = path;
     return 0;
 }
 
 void llama_model_t3::capsule_clear() {
-    cap.buf.reset();
-    cap.ctx.reset();
-    memset(cap.a, 0, sizeof(cap.a));
-    memset(cap.b, 0, sizeof(cap.b));
+    if (cap.allocated) {                  // зануляем слоты, буфер/граф не трогаем
+        for (uint32_t z = capsule_z0; z < capsule_z1; ++z) {
+            for (int mat = 0; mat < 3; ++mat) {
+                std::vector<float> za((size_t) ggml_nelements(cap.a[z][mat]), 0.0f);
+                std::vector<float> zb((size_t) ggml_nelements(cap.b[z][mat]), 0.0f);
+                ggml_backend_tensor_set(cap.a[z][mat], za.data(), 0, ggml_nbytes(cap.a[z][mat]));
+                ggml_backend_tensor_set(cap.b[z][mat], zb.data(), 0, ggml_nbytes(cap.b[z][mat]));
+            }
+        }
+    }
     cap.active = false;
     cap.domain.clear();
 }
@@ -252,7 +261,7 @@ llama_model_t3::graph<embed>::graph(const llm_graph_params & params) : llm_graph
             ggml_tensor * g  = build_lora_mm(L.ffn_gate, h2);
             ggml_tensor * u  = build_lora_mm(L.ffn_up,   h2);
             // нативная капсула: g += Bg(Ag·h2), u += Bu(Au·h2) — физ. слой, все проходы лупа
-            if (m.cap.active && phys >= m.capsule_z0 && phys < m.capsule_z1) {
+            if (m.cap.allocated && phys >= m.capsule_z0 && phys < m.capsule_z1) {
                 for (int mat = 0; mat < 2; ++mat) {
                     ggml_tensor * z = ggml_mul_mat(ctx0, m.cap.a[phys][mat], h2);
                     ggml_tensor * d = ggml_mul_mat(ctx0, m.cap.b[phys][mat], z);
@@ -262,7 +271,7 @@ llama_model_t3::graph<embed>::graph(const llm_graph_params & params) : llm_graph
             ggml_tensor * act = ggml_mul(ctx0, ggml_silu(ctx0, g), u);
             cb(act, "ffn_act", il);
             cur = build_lora_mm(L.ffn_down, act);
-            if (m.cap.active && phys >= m.capsule_z0 && phys < m.capsule_z1) {
+            if (m.cap.allocated && phys >= m.capsule_z0 && phys < m.capsule_z1) {
                 ggml_tensor * z = ggml_mul_mat(ctx0, m.cap.a[phys][2], act);
                 cur = ggml_add(ctx0, cur, ggml_mul_mat(ctx0, m.cap.b[phys][2], z));
             }

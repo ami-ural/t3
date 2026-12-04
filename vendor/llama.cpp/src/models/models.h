@@ -202,10 +202,13 @@ struct llama_model_t3 : public llama_model_base {
         ggml_tensor * a[128][3] = {};   // индекс = физ. блок (unrolled до 82+), не слой npz
         ggml_tensor * b[128][3] = {};
         bool active = false;
+        bool allocated = false;         // слоты выделены (в графе всегда; нули = нет эффекта)
         std::string domain;
         ggml_context_ptr ctx;
         ggml_backend_buffer_ptr buf;
     } cap;
+    // выделить нулевые слоты ОДИН раз (до резерва графа) — тогда swap не требует пересборки графа
+    void capsule_init();
     // загрузка/выгрузка капсулы (T3CAP02). 0 = ок. Вызывать из triton-server /capsule.
     int32_t capsule_load(const std::string & path);
     void capsule_clear();
